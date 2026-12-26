@@ -78,12 +78,21 @@ accessibility features and any app you did not select are unaffected.
 > **Verify it works:** opening the main screen runs a non-destructive self-check (using a
 > separate auto-expiring window without touching your hidden list) across both
 > `AccessibilityManager` and `Settings.Secure`. When the self-check fails or detects a conflict
-> with another low-level Zygisk hooking module (such as `HMA-OSS`), the status title tells you directly.
-> You can also check by hand: the "Current device state" section shows the two intercepted
-> paths. Tick the module's **own** package name and it reports "not enabled / empty list";
-> untick it and you get the real device values.
-> The hidden list starts empty (only the apps you tick are hidden), so hiding the module
-> itself is your choice.
+> with another low-level module, the home status card tells you directly.
+> You can also open the "Self-check & diagnostics" sub-page to inspect all four interception
+> layers; ticking the module's **own** package in the hidden list turns its live readings to
+> "Off (Not detected)", while unticking it restores the real device values.
+
+## Conflict with `HMA-OSS` (Zygisk)
+
+If you have **Zygisk-based `HMA-OSS`** installed on the same device, the two modules will conflict at the ART hook layer:
+
+- **Why it conflicts (with zero errors in Xposed logs):**
+  `HMA-OSS` already ships its own built-in accessibility-hiding implementation (`AccessibilityPreset`, `AccessibilityHook` and `ContentProviderHook`). During boot inside `system_server`, **even if you never enabled its Accessibility preset**, `HMA-OSS` unconditionally hooks the exact same framework methods (`AccessibilityManagerService#addClient`, `getEnabledAccessibilityServiceList` and `ContentProvider$Transport`) using its own standalone ART hooking engine (`AndroidVMTools` in `DIRECT` entrypoint-replacement mode).
+  Because `HMA-OSS` installs its hooks after `PackageManagerService` becomes ready — later than LSPosed's `onSystemServerStarting` — it overwrites the trampolines LSPosed installed earlier. As a result, LSPosed shows the module as active and records no errors in Xposed logs, yet calls bypass our hooks.
+- **Recommendation:**
+  - **If you already use Zygisk `HMA-OSS`:** do not enable both modules together. Instead, enable `HMA-OSS`'s built-in **Accessibility** settings preset for your target apps and add your third-party accessibility tools to its hidden app list.
+  - **If you do not use `HMA-OSS`:** use `HideAccessibility` on its own as normal. Starting from `v1.1.0`, the inner `SettingsProvider` fallback hook and live self-check automatically detect this class of hook override and alert you directly on the home screen.
 
 ## Language
 
@@ -106,7 +115,7 @@ adb logcat -s HideAccessibility:V HideAccessibility.Diagnostics:V HideAccessibil
 - `HideAccessibility.Hooks` — the calling package, logged on the first hit
 
 **Reading `system_server` logs requires root**; a non-root `adb shell` cannot see them.
-When reporting an issue, attaching an LSPosed log export makes it much easier to diagnose.
+Because the default log level is **Errors only** (zero daily runtime logging overhead), temporarily switch **Log level** on the home screen to **Verbose debug** and reproduce the issue once before capturing logs. When opening an Issue, please attach **both** the `.txt` report exported from "Self-check & diagnostics" and the log archive exported from LSPosed Manager.
 
 ## What this module can and cannot do
 

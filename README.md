@@ -59,10 +59,19 @@
 
 > **验证是否生效**：进入主界面会自动执行一次非破坏式自检（开启独立临时自检窗口，绝不改动用户的隐藏列表），
 > 同时检测 `AccessibilityManager` 与 `Settings.Secure` 两条通道是否均返回"未启用"。
-> 自检未通过或检测到与其他底层模块（如 Zygisk 版 `HMA-OSS` 的无障碍/设置钩子）冲突时，状态标题会直接给出针对性提示。
-> 也可以手动对照：「当前设备实际状态」区显示的就是被拦截的两条通道。
-> 把模块**自己**的包名勾上，该区域会显示"未启用 / 列表为空"；取消勾选则显示设备真值。
-> 隐藏列表默认为空（只隐藏用户勾选的应用），模块自己要不要隐藏由用户决定。
+> 自检未通过或检测到与其他底层模块冲突时，主页状态卡片会直接给出针对性提示。
+> 也可以进入「状态自检与故障诊断」子页面查看四项通俗体检清单；若在应用列表里把本模块**自己**也勾上，该页面的实时读数会全部变为"未开启"，取消勾选则恢复显示设备真值。
+
+## 与 `HMA-OSS`（Zygisk 版隐藏应用列表）的冲突说明
+
+如果你手机里同时安装了 **Zygisk 版的 `HMA-OSS`**，两者会产生底层 Hook 冲突：
+
+- **为什么会冲突（且 Xposed 日志完全无报错）**：
+  `HMA-OSS` 自身已经内置了隐藏无障碍的功能（`AccessibilityPreset` + `AccessibilityHook` + `ContentProviderHook`）。它在开机进入 `system_server` 后，**无论你有没有在里面开启无障碍预设**，都会使用它自带的独立 ART Hook 引擎（`AndroidVMTools` `DIRECT` 入口替换模式）无条件挂载与本模块完全相同的系统方法（`AccessibilityManagerService#addClient`、`getEnabledAccessibilityServiceList` 及 `ContentProvider$Transport`）。
+  由于 `HMA-OSS` 在等待 `PackageManagerService` 就绪后才挂钩（时机晚于 LSPosed 的 `onSystemServerStarting`），它会直接把 LSPosed 先装好的跳板覆盖掉——因此在 LSPosed 管理器和 Xposed 日志里一切看似正常、没有任何报错，但实际请求已走不到本模块。
+- **使用建议**：
+  - **已安装 Zygisk 版 `HMA-OSS` 的用户**：不建议两个模块同时开启。请直接在 `HMA-OSS` 的目标应用配置中启用其内置的「**无障碍（Accessibility）**」设置预设，并将第三方无障碍工具加入应用隐藏名单；
+  - **未安装 `HMA-OSS` 的用户**：正常单独使用本模块即可。自 `v1.1.0` 起，本模块内置了内层 `SettingsProvider` 兜底钩子与覆盖检测，一旦遇到类似的底层模块抢占入口，主页会直接醒目提示冲突原因。
 
 ## 语言
 
@@ -85,7 +94,7 @@ adb logcat -s HideAccessibility:V HideAccessibility.Diagnostics:V HideAccessibil
 - `HideAccessibility.Hooks` —— 首次命中时记录调用方包名。
 
 **读 `system_server` 的日志需要 root**，非 root 的 `adb shell` 拿不到。
-反馈问题时，附上 LSPosed 导出的日志会更容易定位。
+由于默认日志等级为「**仅错误**」（日常运行零日志开销），排查问题前建议先在主页将「日志等级」临时切为「**详细调试**」并复现一次，然后在反馈 Issue 时**同时附上「状态自检与故障诊断」页导出的诊断报告（`.txt`）以及 LSPosed 管理器导出的日志压缩包**。
 
 ## 这个模块能做什么、不能做什么
 
