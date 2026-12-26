@@ -22,24 +22,18 @@ package app.hide.accessibility.hook
 
 import android.os.SystemClock
 import android.util.Log
+import app.hide.accessibility.data.LogLevel
 import io.github.libxposed.api.XposedInterface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * hook 侧日志门面：同一条日志**同时**写 logcat 和框架日志。
+ * hook 侧分级日志门面。
  *
- * ## 为什么要写两份
- *
- * logcat 只写进当前进程的环形缓冲区，而本模块的关键日志都在 `system_server` 里——
- * 普通用户既没有 root 也没有 adb，根本读不到。libxposed 的 [XposedInterface.log]
- * 会把日志交给框架并写进导出的 `modules_*.log`，无需 root 即可远程排障。
- *
- * ## 异常限流保护
- *
- * Hook 点位于 `system_server` 高频 Binder 路径上。一旦某台定制 ROM 出现持续性的反射或运行时异常，
- * 无节制地输出堆栈会拖慢 `system_server` 并冲刷掉开机阶段的关键初始化日志。
- * [eThrottled] 按故障键限流（首次立即输出完整堆栈，冷却窗口内仅计数并在恢复窗口后汇总）。
+ * ## 零日常开销设计
+ *  - 默认等级为 [LogLevel.ERROR]：所有 [d] / [i] 调用采用 `inline` + 惰性 lambda，
+ *    当等级未开启时**连字符串拼接都不会执行**，更不会触发 `logd` 与 `XposedInterface.log` 跨进程写入。
+ *  - 错误与告警（[w] / [e] / [eThrottled]）在 [LogLevel.ERROR] 及以上生效，[LogLevel.OFF] 下完全静默。
  */
 object ModuleLog {
 
@@ -56,28 +50,36 @@ object ModuleLog {
     @Volatile
     private var iface: XposedInterface? = null
 
-    /** 由 [ModuleEntry] 在被框架加载或热重载时登记；登记前所有调用只写 logcat */
+    @Volatile
+    var level: LogLevel = LogLevel.DEFAULT
+
     fun attach(xposed: XposedInterface) {
         iface = xposed
     }
 
-    fun i(tag: String, message: String) {
-        runCatching { Log.i(tag, message) }
-        runCatching { iface?.log(Log.INFO, tag, message) }
+    fun isEnabled(minLevel: LogLevel): Boolean = level.code >= minLevel.code
+
+    inline fun d(tag: String, message: () -> String) {
+        if (isEnabled(LogLevel.DEBUG)) {
+            writeRaw(Log.DEBUG, tag, message(), null)
+        }
     }
 
-    fun w(tag: String, message: String) {
-        runCatching { Log.w(tag, message) }
-        runCatching { iface?.log(Log.WARN, tag, message) }
+    inline fun i(tag: String, message: () -> String) {
+        if (isEnabled(LogLevel.INFO)) {
+            writeRaw(Log.INFO, tag, message(), null)
+        }
+    }
+
+    inline fun w(tag: String, message: () -> String) {
+        if (isEnabled(LogLevel.ERROR)) {
+            writeRaw(Log.WARN, tag, message(), null)
+        }
     }
 
     fun e(tag: String, message: String, tr: Throwable? = null) {
-        runCatching {
-            if (tr == null) Log.e(tag, message) else Log.e(tag, message, tr)
-        }
-        runCatching {
-            if (tr == null) iface?.log(Log.ERROR, tag, message)
-            else iface?.log(Log.ERROR, tag, message, tr)
+        if (isEnabled(LogLevel.ERROR)) {
+            writeRaw(Log.ERROR, tag, message, tr)
         }
     }
 
@@ -85,6 +87,7 @@ object ModuleLog {
      * 按 [key] 限流的错误日志：首次触发立即打印完整堆栈，[THROTTLE_WINDOW_MS] 内重复触发只累计次数。
      */
     fun eThrottled(key: String, tag: String, message: String, tr: Throwable? = null) {
+        if (!isEnabled(LogLevel.ERROR)) return
         val now = SystemClock.elapsedRealtime()
         if (throttleMap.size > MAX_THROTTLE_KEYS) {
             throttleMap.clear()
@@ -98,6 +101,23 @@ object ModuleLog {
         state.lastLoggedAt = now
         val dropped = state.suppressed.getAndSet(0)
         val finalMsg = if (dropped > 0) "$message (suppressed $dropped similar error(s))" else message
-        e(tag, finalMsg, tr)
+        writeRaw(Log.ERROR, tag, finalMsg, tr)
+    }
+
+    @PublishedApi
+    internal fun writeRaw(priority: Int, tag: String, message: String, tr: Throwable?) {
+        runCatching {
+            when (priority) {
+                Log.DEBUG -> Log.d(tag, message)
+                Log.INFO -> Log.i(tag, message)
+                Log.WARN -> Log.w(tag, message)
+                else -> if (tr == null) Log.e(tag, message) else Log.e(tag, message, tr)
+            }
+        }
+        runCatching {
+            // libxposed 仅在 WARN/ERROR 或用户显式开启 INFO/DEBUG 时写入框架日志
+            if (tr == null) iface?.log(priority, tag, message)
+            else iface?.log(priority, tag, message, tr)
+        }
     }
 }

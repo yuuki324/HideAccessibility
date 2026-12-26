@@ -51,11 +51,18 @@ class AppsAdapter(
     private val onToggle: (AppRow) -> Unit,
 ) : BaseAdapter() {
 
-    private class ViewHolder(view: View) {
+    private inner class ViewHolder(view: View) {
         val icon: ImageView = view.findViewById(R.id.app_icon)
         val name: TextView = view.findViewById(R.id.app_name)
         val pkg: TextView = view.findViewById(R.id.app_package)
         val check: CheckBox = view.findViewById(R.id.app_check)
+        var boundRow: AppRow? = null
+
+        init {
+            val listener = View.OnClickListener { boundRow?.let(onToggle) }
+            view.setOnClickListener(listener)
+            check.setOnClickListener(listener)
+        }
     }
 
     private val rows = ArrayList<AppRow>()
@@ -103,13 +110,11 @@ class AppsAdapter(
         }
 
         val row = rows[position]
+        holder.boundRow = row
         holder.name.text = row.label
         holder.pkg.text = row.packageName
         holder.check.isChecked = row.blocked
         bindIcon(holder.icon, row.packageName)
-
-        view.setOnClickListener { onToggle(row) }
-        holder.check.setOnClickListener { onToggle(row) }
         return view
     }
 
@@ -117,10 +122,14 @@ class AppsAdapter(
         imageView.tag = packageName
         val cached = iconCache.get(packageName)
         if (cached != null) {
-            imageView.setImageDrawable(cached)
+            if (imageView.drawable !== cached) {
+                imageView.setImageDrawable(cached)
+            }
             return
         }
-        imageView.setImageDrawable(defaultIcon)
+        if (imageView.drawable !== defaultIcon) {
+            imageView.setImageDrawable(defaultIcon)
+        }
         if (released || !pendingIcons.add(packageName)) return
 
         iconExecutor.execute {

@@ -212,7 +212,7 @@ object PackageNames {
             resolutionPath = "UNAVAILABLE"
             if (!unavailableLogged) {
                 unavailableLogged = true
-                ModuleLog.w(TAG, "cannot resolve UID to package name yet; lastError=${lastError ?: "pms null"}")
+                ModuleLog.w(TAG) { "cannot resolve UID to package name yet; lastError=${lastError ?: "pms null"}" }
             }
         }
         return null
@@ -242,6 +242,6 @@ object PackageNames {
         activeResolver = resolver
         resolutionPath = resolver.name
         unavailableLogged = false
-        ModuleLog.i(TAG, "resolver ready via ${resolver.name}")
+        ModuleLog.i(TAG) { "resolver ready via ${resolver.name}" }
     }
 }

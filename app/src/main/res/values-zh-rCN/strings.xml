@@ -1,65 +1,164 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">别碰无障碍</string>
-    <string name="app_description">让被选中的应用以为你没开无障碍（libxposed API 102）</string>
-    <string name="about_attribution">本应用是上游 GPL-3.0 项目 Nitsuya/DoNotTryAccessibility（https://github.com/Nitsuya/DoNotTryAccessibility）的 libxposed API 102 移植版，上游版权归原作者所有。</string>
+    <string name="app_description">让被选中的应用以为本机没有开启无障碍服务</string>
+    <string name="home_subtitle">按应用隐藏系统的无障碍服务开启状态</string>
+    <string name="about_attribution">本应用是上游 GPL-3.0 项目 Nitsuya/DoNotTryAccessibility（https://github.com/Nitsuya/DoNotTryAccessibility）的 libxposed API 102 移植版，上游版权归原作者所有，基于 GPL-3.0-or-later 许可发布。</string>
+
+    <!-- 状态胶囊徽标与主页大标题 -->
+    <string name="badge_checking">正在检测…</string>
+    <string name="badge_healthy">运行正常</string>
+    <string name="badge_attention">需要关注</string>
+    <string name="badge_inactive">未激活</string>
+    <string name="badge_ready">已就绪</string>
 
     <string name="status_checking">正在检测模块状态…</string>
-    <string name="status_activated">模块已激活</string>
-    <string name="status_not_activated">模块未激活（请在 LSPosed 中启用本模块，并勾选它推荐的作用域，然后重启）</string>
-    <string name="status_scope_missing">模块已激活，但作用域里缺少「推荐作用域」那一项（名称随 LSPosed 版本不同，通常显示为「系统」）</string>
-    <string name="status_self_check_failed">模块已连接框架，但自检未通过——hook 可能没有生效。请检查作用域是否勾选「系统」，以及启用后是否重启过手机。</string>
-    <string name="status_server_unreachable">模块已激活，但 system_server 没有回应——它很可能尚未加载本模块。如果是在本次开机之后安装或更新的，请重启手机后再看。</string>
-    <string name="status_hook_intercepted">模块已加载进 system_server，但 Settings 探针未收到回应——可能存在 HMA-OSS 等 Zygisk 底层钩子覆盖，或当前 ROM 定制了 SettingsProvider。</string>
-    <string name="status_partial_conflict">Settings.Secure 隐藏已生效，但 AccessibilityManager 钩子可能被 HMA-OSS 等底层模块覆盖。如已安装 HMA-OSS，请关闭冲突项或直接使用其内置无障碍隐藏模板。</string>
-    <string name="status_hook_failed">模块已激活、system_server 也有回应，但有一个或多个 hook 没装上。请复制下面的诊断信息反馈。</string>
-    <string name="status_framework">运行框架：%1$s %2$s（API %3$d）</string>
-    <string name="status_system">系统版本：%1$s</string>
-    <string name="status_module">模块版本：%1$s</string>
-    <string name="label_server_state">system_server：%1$s</string>
-    <string name="server_loaded">已加载（pid %1$d）</string>
-    <string name="server_injected_no_probe">框架已注入（pid %1$d），但探针被底层钩子拦截或未响应</string>
-    <string name="server_not_loaded">未加载——hook 没有回应</string>
-    <string name="warning_need_reboot">⚠ 本模块是在本次开机之后安装/更新的，当前系统还没加载它。重启手机后才会生效。</string>
-    <string name="warning_need_reboot_loaded">⚠ 本模块是在本次开机之后安装/更新的。system_server 里运行的仍是更新前的实例，它的隐藏列表和自检读数可能与当前界面不一致。重启手机后恢复同步。</string>
+    <string name="status_activated">无障碍隐藏保护运行中</string>
+    <string name="status_not_activated">模块尚未激活</string>
+    <string name="status_scope_missing">未勾选系统作用域</string>
+    <string name="status_config_error">配置同步通道异常</string>
+    <string name="status_server_unreachable">重启手机后生效</string>
+    <string name="status_hook_intercepted">拦截点被其他模块覆盖</string>
+    <string name="status_partial_conflict">与其他隐藏模块存在冲突</string>
+    <string name="status_hook_failed">部分系统钩子安装失败</string>
+    <string name="status_self_check_failed">功能自检未通过</string>
 
+    <!-- 主页一句人话说明 -->
+    <string name="summary_checking">正在连接框架并检查系统服务中的拦截状态…</string>
+    <string name="summary_activated_with_apps">各项拦截工作正常。已勾选的 %1$d 个应用将无法检测到你开启的无障碍服务，系统自身和其他应用不受影响。</string>
+    <string name="summary_activated_empty">系统拦截已就绪。当前还没有勾选任何应用，点击下方「管理被隐藏的应用」即可添加需要屏蔽的目标应用。</string>
+    <string name="summary_not_activated">请在 LSPosed 管理器中启用本模块，确认勾选推荐的「系统框架」作用域，然后重启手机。</string>
+    <string name="summary_scope_missing">模块已连接框架，但在作用域中缺少「系统框架（system）」。点击本卡片可重新申请授权，或前往 LSPosed 管理器手动勾选后重启手机。</string>
+    <string name="summary_scope_requesting">缺少「系统框架」作用域。已自动向框架发起授权申请，请在下拉通知栏中点击「允许 / Approve」（若误划掉可点击本卡片重新申请），授权后重启手机。</string>
+    <string name="summary_config_error">已连接框架，但配置通道（RemotePreferences）初始化失败，勾选改动将无法同步到系统服务。请尝试重启手机或检查框架状态。</string>
+    <string name="summary_server_unreachable">LSPosed 服务已连接，但系统进程尚未加载本模块。首次启用或更新后请重启一次手机。</string>
+    <string name="summary_hook_intercepted">模块已注入系统服务，但拦截入口未响应，通常是因为 HMA-OSS 等 Zygisk 模块在开机后覆盖了相同的方法。</string>
+    <string name="summary_partial_conflict">系统设置隐藏已生效，但应用接口钩子可能被 HMA-OSS 等底层模块覆盖。建议关闭冲突项或直接使用 HMA-OSS 内置的无障碍隐藏模板。</string>
+    <string name="summary_hook_failed">当前系统上有一项或多项拦截钩子未能成功挂载，请进入「状态自检与故障诊断」导出报告反馈。</string>
+    <string name="summary_self_check_failed">框架已连接，但实测未能隐藏无障碍状态，请进入「状态自检与故障诊断」查看具体环节。</string>
+
+    <string name="warning_need_reboot">⚠ 系统服务尚未加载本模块，请重启一次手机使隐藏保护正式生效。</string>
+    <string name="warning_need_reboot_loaded">⚠ 模块已在开机后安装或更新，系统服务内运行的仍是旧版代码，请重启手机完成同步。</string>
+
+    <string name="scope_request_posted_toast">已自动发起系统作用域申请，请在下拉通知栏中点击「允许 / Approve」</string>
+    <string name="scope_approved_dialog_title">系统作用域已授权</string>
+    <string name="scope_approved_dialog_message">「系统框架」作用域已成功开启。\n\n由于系统服务（system_server）仅在开机启动时加载模块，请现在重启一次手机使隐藏保护正式生效。</string>
+    <string name="scope_manual_dialog_title">需手动勾选系统作用域</string>
+    <string name="scope_manual_dialog_message">当前运行的 LSPosed 版本或分支不支持通过通知自动授权系统框架作用域（%1$s）。\n\n请打开 LSPosed 管理器，在本模块的作用域中手动勾选「系统框架（system）」，然后重启手机。</string>
+    <string name="scope_denied_toast">作用域申请未获通过，点击顶部状态卡片可重新发起申请</string>
+
+    <string name="reboot_dialog_title">需要重启手机</string>
+    <string name="reboot_dialog_first_load">本模块已在框架中启用并具备系统作用域，但系统服务（system_server）仅在开机启动时注入模块。\n\n当前隐藏功能尚未生效，请重启一次手机。</string>
+    <string name="reboot_dialog_code_updated">检测到本模块在本次开机后安装过更新，系统服务（system_server）内运行的仍是更新前的旧版代码。\n\n请重启一次手机，让新版代码完整生效。</string>
+
+    <!-- 主页三格数据概览 -->
+    <string name="metric_hidden_apps">已隐藏应用</string>
+    <string name="metric_masked_calls">累计拦截</string>
+    <string name="metric_self_check">功能自检</string>
+    <string name="metric_val_passed">通过</string>
+    <string name="metric_val_standby">待机中</string>
+    <string name="metric_val_issue">异常</string>
+
+    <!-- 主页分组与功能行 -->
+    <string name="section_core_features">核心功能</string>
     <string name="button_manage_apps">管理被隐藏的应用</string>
+    <string name="desc_manage_apps">勾选不想让其检测到无障碍服务的目标应用</string>
+    <string name="badge_apps_count">已选 %1$d 个</string>
+
+    <string name="title_diagnostics_entry">状态自检与故障诊断</string>
+    <string name="desc_diagnostics_entry">用通俗清单查看各拦截环节是否生效，或导出完整排障报告</string>
+    <string name="badge_diag_ok">全部正常</string>
+    <string name="badge_diag_warn">查看原因</string>
+
+    <string name="section_preferences">偏好设置</string>
+    <string name="label_log_level">日志等级</string>
+    <string name="desc_log_level">日常使用建议选「仅错误」，彻底避免运行期写日志开销</string>
+    <string name="log_level_off">关闭日志（完全静默）</string>
+    <string name="log_level_error">仅错误（默认推荐 · 日常零开销）</string>
+    <string name="log_level_info">常规信息（记录启动与配置变更）</string>
+    <string name="log_level_debug">详细调试（排障抓日志时临时开启）</string>
+    <string name="log_level_short_off">已关闭</string>
+    <string name="log_level_short_error">仅错误</string>
+    <string name="log_level_short_info">常规信息</string>
+    <string name="log_level_short_debug">详细调试</string>
+    <string name="log_level_updated_toast">日志等级已更新为：%1$s</string>
+
     <string name="switch_hide_icon">隐藏桌面图标</string>
-    <string name="link_project">项目主页</string>
-    <string name="group_self_check">当前设备实际状态（自检用）</string>
-    <string name="label_accessibility_state">AccessibilityManager —— 应用查询无障碍状态的接口</string>
-    <string name="label_settings_secure">Settings.Secure —— 应用读取的那条系统设置</string>
-    <string name="label_system_server_side">system_server 侧 —— 真正执行隐藏的那一侧（自检探针）</string>
-    <string name="probe_no_answer">system_server 侧没有任何回应。\n\n这说明模块在 system_server 里的那条 Settings hook 没有在跑：要么模块没被加载（安装或更新 APK 后需要重启手机），要么 hook 安装失败。\n\n请点下面的「复制诊断信息」把文本发给开发者。</string>
-    <string name="probe_injected_but_no_answer">框架报告本模块已注入 system_server（pid %1$d，状态 %2$s），但 Settings 探针未收到回应。\n\n这通常是因为 HMA-OSS 等 Zygisk 底层 ART 钩子在开机后覆盖了相同的方法入口，或 ROM 深度魔改了 SettingsProvider。\n\n请点击下方「复制诊断信息」进行排查。</string>
-    <string name="probe_hook_add_client">addClient: %1$s — 应用注册无障碍客户端时，系统会回「无障碍没开」</string>
-    <string name="probe_hook_service_list">getEnabledAccessibilityServiceList: %1$s — 应用查「已启用哪些无障碍服务」时回空列表</string>
-    <string name="probe_hook_transport">Transport.call/query: %1$s — 拦截 Settings.Secure 的 call 与 Cursor 查询</string>
-    <string name="probe_hook_settings_provider">SettingsProvider.call/query: %1$s — SettingsProvider 直连双保险兜底层</string>
-    <string name="probe_transport_overridden">⚠ 提示：Transport 钩子被跳过（探针由 SettingsProvider 兜底层应答），说明存在 HMA-OSS 等底层模块覆盖了系统方法入口。</string>
-    <string name="hook_status_ok">已装上</string>
-    <string name="hook_status_missing">方法没找到</string>
-    <string name="hook_status_failed">安装失败</string>
-    <string name="hook_status_class_missing">类没找到</string>
-    <string name="hook_status_unknown">待加载</string>
-    <string name="probe_pid">pid: %1$d — system_server 的进程号</string>
-    <string name="probe_blocked">生效的隐藏列表: %1$d 个 — system_server 里真正在拦的列表，不是界面上的勾选数</string>
-    <string name="probe_counters">queries/hits: %1$d / %2$d — hook 被调用 %1$d 次，其中 %2$d 次判定为要隐藏</string>
-    <string name="probe_resolver">包名解析: %1$s — UID 换包名走的入口</string>
-    <string name="probe_list_compare">隐藏列表：界面 %1$d 个 / system_server 生效 %2$d 个</string>
-    <string name="probe_list_out_of_sync">不一致——配置没有送达 system_server，安装/更新后请重启手机</string>
-    <string name="probe_line_raw">原始回答：</string>
-    <string name="button_copy_diagnostics">复制诊断信息</string>
-    <string name="diag_copied">诊断信息已复制到剪贴板</string>
-    <string name="diag_copy_failed">复制失败：%1$s</string>
+    <string name="desc_hide_icon">从桌面移除图标，隐藏后仍可从 LSPosed 管理器进入设置</string>
 
     <string name="label_language">语言 / Language</string>
+    <string name="desc_language">切换本模块界面的显示语言</string>
     <string name="language_follow_system">跟随系统 / Follow system</string>
-    <string name="language_unsupported">系统版本低于 Android 13，不支持应用内切换语言</string>
+    <string name="language_unsupported">系统版本低于 Android 13，不支持应用内独立切换语言</string>
 
-    <string name="title_apps">选择应用</string>
-    <string name="action_back">返回</string>
-    <string name="action_search">搜索</string>
+    <string name="section_more">更多</string>
+    <string name="title_about_entry">关于与环境信息</string>
+    <string name="desc_about_entry">查看版本号、框架与系统信息、项目主页及开源许可</string>
+
+    <!-- 自检与诊断子页面 -->
+    <string name="action_recheck">重新检测</string>
+    <string name="diag_verdict_ok_title">所有隐藏通道均已实测生效</string>
+    <string name="diag_verdict_ok_desc">已模拟被隐藏应用实测系统的两条无障碍查询通道，确认受限应用拿到的均是「无障碍未开启」。</string>
+    <string name="diag_verdict_standby_title">拦截钩子已就绪（当前本机未开启无障碍）</string>
+    <string name="diag_verdict_standby_desc">系统内的各层拦截钩子均已正常挂载。由于你手机当前没有开启任何无障碍服务，当你开启无障碍服务后隐藏保护会自动生效。</string>
+    <string name="diag_verdict_warn_title">检测到部分环节需要处理</string>
+    <string name="diag_verdict_warn_desc">请查看下方体检表中标黄的项目，按说明重启手机或排查冲突模块。</string>
+
+    <string name="diag_section_checks">各拦截环节体检表</string>
+    <string name="diag_state_ok">正常</string>
+    <string name="diag_state_warn">需关注</string>
+    <string name="diag_state_error">未就绪</string>
+
+    <string name="diag_check1_title">1. 系统服务注入（system_server）</string>
+    <string name="diag_check1_ok">模块已成功运行在系统服务进程内（进程号 %1$d）。</string>
+    <string name="diag_check1_injected_no_probe">框架已注入（进程号 %1$d），但自检询问被其他底层模块截断。</string>
+    <string name="diag_check1_fail">系统服务尚未加载本模块，请确认已在 LSPosed 中启用并重启手机。</string>
+
+    <string name="diag_check2_title">2. 应用接口拦截（AccessibilityManager）</string>
+    <string name="diag_check2_ok">工作正常。被勾选应用调用系统接口查询无障碍开关或服务列表时，只会收到「未开启 / 空列表」。</string>
+    <string name="diag_check2_conflict">钩子开机已装上，但实测未拦住，可能被 HMA-OSS 等 Zygisk 模块后发覆盖。</string>
+    <string name="diag_check2_fail">该层拦截未生效（状态：%1$s）。</string>
+
+    <string name="diag_check3_title">3. 系统设置拦截（Settings.Secure 双保险）</string>
+    <string name="diag_check3_ok">双层拦截已就绪（Transport + SettingsProvider），无论是常规读取还是直接查设置数据库均会返回未开启。</string>
+    <string name="diag_check3_fallback">外层 Transport 已被其他模块覆盖，但内层 SettingsProvider 兜底钩子仍在正常保护设置读取。</string>
+    <string name="diag_check3_fail">系统设置拦截未生效（状态：%1$s）。</string>
+
+    <string name="diag_check4_title">4. 应用身份识别与名单同步</string>
+    <string name="diag_check4_ok">名单已同步（当前生效 %1$d 个应用）。开机以来共检查 %2$d 次查询，成功伪装拦截 %3$d 次。</string>
+    <string name="diag_check4_out_of_sync">名单未同步：界面已选 %1$d 个，但系统内生效的是 %2$d 个，更新模块后请重启手机。</string>
+    <string name="diag_check4_fail">等待系统服务响应后再核对同步状态。</string>
+
+    <string name="diag_section_live">本应用当前读到的无障碍状态</string>
+    <string name="diag_live_am">通过应用接口查询</string>
+    <string name="diag_live_secure">通过系统设置查询</string>
+    <string name="diag_live_touch">触摸浏览（如 TalkBack）</string>
+    <string name="diag_val_off">未开启</string>
+    <string name="diag_val_on_count">已开启（%1$d 个服务运行中）</string>
+    <string name="diag_val_on">已开启</string>
+    <string name="diag_live_tip">小贴士：此处默认展示你手机的真实无障碍状态。如果你想直观验证隐藏效果，可在应用列表里把「别碰无障碍」自身也勾上，再回到这里就会看到全部变成「未开启」。</string>
+
+    <string name="diag_expand_raw">展开底层技术原始数据（反馈问题用） ▾</string>
+    <string name="diag_collapse_raw">收起底层技术原始数据 ▴</string>
+    <string name="button_export_diagnostics">导出完整诊断报告</string>
+    <string name="diag_export_dialog_title">诊断报告已导出</string>
+    <string name="diag_export_dialog_message">诊断报告文件已保存成功。\n\n在反馈问题（提交 Issue）时，请务必同时提交以下两份材料：\n1. 刚刚导出的这份诊断报告文件（.txt）；\n2. 在 LSPosed 管理器「日志」页导出的日志压缩包。\n\n提示：若问题可复现，建议先在主页将「日志等级」临时切为「详细调试」，复现一次问题后再导出 LSPosed 日志，以便精准定位原因。</string>
+    <string name="diag_export_failed">导出失败：%1$s</string>
+
+    <!-- 关于子页面 -->
+    <string name="about_section_env">当前运行环境</string>
+    <string name="about_env_framework">Xposed 框架</string>
+    <string name="about_env_android">Android 版本</string>
+    <string name="about_env_build">系统构建号</string>
+    <string name="about_env_channel">配置同步通道</string>
+    <string name="about_env_not_connected">未连接</string>
+    <string name="about_section_links">开源仓库与许可协议</string>
+    <string name="link_project">项目主页（GitHub）</string>
+    <string name="about_upstream_project">上游原项目（DoNotTryAccessibility）</string>
+
+    <!-- 应用管理子页面 -->
+    <string name="title_apps">管理被隐藏的应用</string>
+    <string name="action_back">‹ 返回</string>
     <string name="action_filter">筛选</string>
     <string name="action_refresh">刷新</string>
     <string name="action_export">导出</string>
@@ -67,19 +166,19 @@
     <string name="filter_all">全部</string>
     <string name="filter_user">用户应用</string>
     <string name="filter_system">系统应用</string>
-    <string name="filter_clear">清除</string>
-    <string name="hint_search">按应用名或包名搜索</string>
-    <string name="loading">加载中…</string>
+    <string name="filter_button_fmt">%1$s ▾</string>
+    <string name="hint_search">搜索应用名称或包名</string>
+    <string name="loading">正在读取应用列表…</string>
     <string name="no_data">没有匹配的应用</string>
-    <string name="count_result">共 %1$d 个应用</string>
-    <string name="hint_selected_first">已选中的应用排在前面</string>
-    <string name="export_success">导出成功</string>
-    <string name="export_failed">导出失败</string>
-    <string name="import_success">导入成功</string>
-    <string name="import_failed">导入失败</string>
-    <string name="blocked_not_delivered">配置通道未就绪，改动没有生效（请确认模块已在 LSPosed 中激活后重试）</string>
+    <string name="apps_permission_hint">未读取到已安装应用列表。若你使用的是澎湃 OS / MIUI / ColorOS / OriginOS 等国产系统，请前往系统「应用信息 → 权限管理」允许本应用的「读取应用列表」权限，再点击右上角刷新。</string>
+    <string name="count_result">当前显示 %1$d 个应用 · 共隐藏 %2$d 个（已选应用置顶）</string>
+    <string name="export_success">配置导出成功</string>
+    <string name="export_failed">配置导出失败</string>
+    <string name="import_success">配置导入成功</string>
+    <string name="import_failed">配置导入失败</string>
+    <string name="blocked_not_delivered">配置通道未就绪，改动尚未生效（请先在 LSPosed 中激活本模块）</string>
     <string name="blocked_toast">已隐藏：%1$s</string>
     <string name="unblocked_toast">已取消隐藏：%1$s</string>
-    <string name="confirm">确定</string>
     <string name="cancel">取消</string>
+    <string name="ok_got_it">我知道了</string>
 </resources>

@@ -33,7 +33,8 @@
   `LIST_secure` / `ContentResolver.query` 读取 `Settings.Secure.ACCESSIBILITY_ENABLED`、
   `ENABLED_ACCESSIBILITY_SERVICES`、`TOUCH_EXPLORATION_ENABLED` 时，拿到的是"无障碍没开"。
 - **只对外部调用方返回虚假状态**：判断依据是完整 `Binder.getCallingUid()`（原生兼容多用户、工作资料、应用分身与隐私空间），并对 `system_server` 自身内部调用快速短路放行。
-- **非破坏式双通道自检与冲突诊断**：进入主界面时通过数秒自动过期的独立自检窗口（绝不修改用户的隐藏应用列表），同时实测 `AccessibilityManager` 与 `Settings.Secure` 两条通道，并结合 API 102 `runningTargets` 与 `SettingsProvider` 双层钩子识别诸如 `HMA-OSS` 等底层 Zygisk 钩子覆盖冲突。
+- **非破坏式双通道自检与分层诊断界面**：主页只展示直观的运行健康结论与三项核心概览指标；独立的「状态自检与故障诊断」子页面以通俗体检清单展示各拦截层状态（底层技术原始探针默认折叠，支持导出完整诊断报告 `.txt` 文件），并结合 API 102 `runningTargets` 与 `SettingsProvider` 双层钩子定位 `HMA-OSS` 等底层 Zygisk 冲突。
+- **分级日志控制（日常零开销）**：内置四档日志等级（关闭 / **仅错误〔默认〕** / 常规信息 / 详细调试），通过配置通道免重启实时同步到 `system_server`。默认档位下运行期热路径零字符串拼接、零 `logd` 写入、零 Xposed IPC 日志开销。
 - **支持 API 102 热重载与多语言**：支持在兼容热重载的框架上免重启更新钩子；提供简体中文 / 繁體中文 / English，Android 13+ 可在应用内切换。
 
 ## 环境要求

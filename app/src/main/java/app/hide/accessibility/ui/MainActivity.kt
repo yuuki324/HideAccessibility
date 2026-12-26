@@ -20,21 +20,14 @@
 
 package app.hide.accessibility.ui
 
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.Settings
 import android.view.View
-import android.widget.Button
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -42,92 +35,137 @@ import app.hide.accessibility.BuildConfig
 import app.hide.accessibility.Const
 import app.hide.accessibility.R
 import app.hide.accessibility.data.ConfigStore
+import app.hide.accessibility.data.LogLevel
 import app.hide.accessibility.utils.Activation
+import app.hide.accessibility.utils.Activation.ScopeRequestOutcome
 import app.hide.accessibility.utils.Activation.SelfCheckVerdict
+import app.hide.accessibility.utils.DiagnosticsSnapshot
+import app.hide.accessibility.utils.DiagnosticsSnapshot.RebootReason
 import app.hide.accessibility.utils.LocaleHelper
-import io.github.libxposed.service.HookedTarget
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 主界面：激活状态、系统自检、入口。
+ * 主页：只展示普通用户一眼能看懂的运行状态、三项核心指标、子页面导航与常用设置。
  *
- * 所有跨进程诊断与自检读取均在后台单线程执行器（[diagExecutor]）中运行，避免阻塞主线程造成掉帧或 ANR。
+ * 详细自检体检表与底层技术探针收进独立的 [DiagnosticsActivity]；环境信息与许可声明收进 [AboutActivity]。
  */
 class MainActivity : BaseActivity() {
 
+    private lateinit var homeTitle: TextView
+    private lateinit var homeSubtitle: TextView
+    private lateinit var statusBadge: TextView
     private lateinit var statusTitle: TextView
-    private lateinit var statusFramework: TextView
-    private lateinit var statusModule: TextView
-    private lateinit var statusSystem: TextView
-    private lateinit var statusServer: TextView
-    private lateinit var switchHideIcon: Switch
-    private lateinit var languageRow: TextView
-
-    private lateinit var buttonApps: Button
-    private lateinit var buttonCopyDiag: Button
-    private lateinit var linkProject: TextView
-    private lateinit var textAttribution: TextView
-    private lateinit var labelSelfCheck: TextView
-    private lateinit var labelAccessibility: TextView
-    private lateinit var labelSettings: TextView
-    private lateinit var labelProbe: TextView
-    private lateinit var labelHideIcon: TextView
-    private lateinit var labelLanguageRow: TextView
+    private lateinit var statusSummary: TextView
     private lateinit var warningReboot: TextView
+
+    private lateinit var metricBlockedValue: TextView
+    private lateinit var metricBlockedLabel: TextView
+    private lateinit var metricHitsValue: TextView
+    private lateinit var metricHitsLabel: TextView
+    private lateinit var metricHealthValue: TextView
+    private lateinit var metricHealthLabel: TextView
+
+    private lateinit var sectionFeatures: TextView
+    private lateinit var titleManageApps: TextView
+    private lateinit var descManageApps: TextView
+    private lateinit var badgeManageApps: TextView
+    private lateinit var titleDiagnostics: TextView
+    private lateinit var descDiagnostics: TextView
+    private lateinit var badgeDiagnostics: TextView
+
+    private lateinit var sectionSettings: TextView
+    private lateinit var labelLogLevel: TextView
+    private lateinit var descLogLevel: TextView
+    private lateinit var textLogLevelValue: TextView
+    private lateinit var labelHideIcon: TextView
+    private lateinit var descHideIcon: TextView
+    private lateinit var switchHideIcon: Switch
+    private lateinit var labelLanguageRow: TextView
+    private lateinit var descLanguage: TextView
+    private lateinit var textLanguageValue: TextView
+
+    private lateinit var sectionMore: TextView
+    private lateinit var titleAbout: TextView
+    private lateinit var descAbout: TextView
+    private lateinit var textAboutVersion: TextView
 
     private val statusHandler = Handler(Looper.getMainLooper())
     private val diagExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ha-diagnostics").apply { isDaemon = true }
+        Thread(r, "ha-home-refresh").apply { isDaemon = true }
     }
     private val selfCheckRunning = AtomicBoolean(false)
+    private val scopeRequestInFlight = AtomicBoolean(false)
     private var unsubscribeActivation: (() -> Unit)? = null
+    private var activeDialog: AlertDialog? = null
 
-    private var lastProbe: Activation.ProbeReport? = null
-    private var lastSystemTarget: Activation.SystemTargetInfo? = null
+    @Volatile
+    private var scopePromptPending = false
+
+    @Volatile
     private var lastVerdict: SelfCheckVerdict = SelfCheckVerdict.INCONCLUSIVE
 
-    private data class SelfCheckPanelSnapshot(
-        val probe: Activation.ProbeReport,
-        val systemTarget: Activation.SystemTargetInfo,
-        val installedAfterBoot: Boolean,
-        val appSideBlockedCount: Int,
-        val managerText: String,
-        val secureText: String,
-    )
+    @Volatile
+    private var lastSnapshot: DiagnosticsSnapshot? = null
 
     override fun onCreate() {
         setContentView(R.layout.activity_main)
 
+        homeTitle = findViewById(R.id.home_title)
+        homeSubtitle = findViewById(R.id.home_subtitle)
+        statusBadge = findViewById(R.id.status_badge)
         statusTitle = findViewById(R.id.status_title)
-        statusFramework = findViewById(R.id.status_framework)
-        statusModule = findViewById(R.id.status_module)
-        statusSystem = findViewById(R.id.status_system)
-        statusServer = findViewById(R.id.status_server)
-        switchHideIcon = findViewById(R.id.switch_hide_icon)
-
-        buttonApps = findViewById(R.id.button_apps)
-        buttonCopyDiag = findViewById(R.id.button_copy_diag)
-        linkProject = findViewById(R.id.link_project)
-        textAttribution = findViewById(R.id.text_attribution)
-        labelSelfCheck = findViewById(R.id.label_self_check)
-        labelAccessibility = findViewById(R.id.label_accessibility)
-        labelSettings = findViewById(R.id.label_settings)
-        labelProbe = findViewById(R.id.label_probe)
-        labelHideIcon = findViewById(R.id.label_hide_icon)
-        labelLanguageRow = findViewById(R.id.label_language_row)
+        statusSummary = findViewById(R.id.status_summary)
         warningReboot = findViewById(R.id.warning_reboot)
 
-        renderTexts()
+        metricBlockedValue = findViewById(R.id.metric_blocked_value)
+        metricBlockedLabel = findViewById(R.id.metric_blocked_label)
+        metricHitsValue = findViewById(R.id.metric_hits_value)
+        metricHitsLabel = findViewById(R.id.metric_hits_label)
+        metricHealthValue = findViewById(R.id.metric_health_value)
+        metricHealthLabel = findViewById(R.id.metric_health_label)
 
-        buttonApps.setOnClickListener { openApps() }
-        buttonCopyDiag.setOnClickListener { copyDiagnostics() }
-        linkProject.setOnClickListener {
-            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PROJECT_URL))) }
-                .onFailure { toast("cannot open browser") }
-        }
-        languageRow = findViewById(R.id.text_language_value)
+        sectionFeatures = findViewById(R.id.section_features)
+        titleManageApps = findViewById(R.id.title_manage_apps)
+        descManageApps = findViewById(R.id.desc_manage_apps)
+        badgeManageApps = findViewById(R.id.badge_manage_apps)
+        titleDiagnostics = findViewById(R.id.title_diagnostics)
+        descDiagnostics = findViewById(R.id.desc_diagnostics)
+        badgeDiagnostics = findViewById(R.id.badge_diagnostics)
+
+        sectionSettings = findViewById(R.id.section_settings)
+        labelLogLevel = findViewById(R.id.label_log_level)
+        descLogLevel = findViewById(R.id.desc_log_level)
+        textLogLevelValue = findViewById(R.id.text_log_level_value)
+        labelHideIcon = findViewById(R.id.label_hide_icon)
+        descHideIcon = findViewById(R.id.desc_hide_icon)
+        switchHideIcon = findViewById(R.id.switch_hide_icon)
+        labelLanguageRow = findViewById(R.id.label_language_row)
+        descLanguage = findViewById(R.id.desc_language)
+        textLanguageValue = findViewById(R.id.text_language_value)
+
+        sectionMore = findViewById(R.id.section_more)
+        titleAbout = findViewById(R.id.title_about)
+        descAbout = findViewById(R.id.desc_about)
+        textAboutVersion = findViewById(R.id.text_about_version)
+
+        renderStaticTexts()
+        renderLogLevel()
         renderLanguage()
+
+        // 导航入口
+        findViewById<View>(R.id.card_status).setOnClickListener { onStatusCardClicked() }
+        findViewById<View>(R.id.row_manage_apps).setOnClickListener { openApps() }
+        findViewById<View>(R.id.tile_blocked).setOnClickListener { openApps() }
+        findViewById<View>(R.id.row_diagnostics).setOnClickListener { openDiagnostics() }
+        findViewById<View>(R.id.tile_hits).setOnClickListener { openDiagnostics() }
+        findViewById<View>(R.id.tile_health).setOnClickListener { openDiagnostics() }
+        findViewById<View>(R.id.row_about).setOnClickListener {
+            startActivity(Intent(this, AboutActivity::class.java))
+        }
+
+        // 偏好设置
+        findViewById<View>(R.id.row_log_level).setOnClickListener { showLogLevelDialog() }
         findViewById<View>(R.id.row_language).setOnClickListener { showLanguageDialog() }
 
         switchHideIcon.isChecked = isLauncherIconShown().not()
@@ -141,25 +179,27 @@ class MainActivity : BaseActivity() {
         unsubscribeActivation = Activation.observe { service ->
             if (service != null) {
                 Activation.tryHotReloadIfStale(service) { reloaded ->
-                    if (reloaded) scheduleDiagnosticsRefresh(runSelfCheck = true)
+                    if (reloaded) scheduleRefresh(runSelfCheck = true)
                 }
             }
-            scheduleDiagnosticsRefresh(runSelfCheck = service != null)
+            scheduleRefresh(runSelfCheck = service != null)
         }
     }
 
     override fun onResume() {
         super.onResume()
-        renderTexts()
+        renderStaticTexts()
+        renderLogLevel()
+        renderLanguage()
         switchHideIcon.isChecked = isLauncherIconShown().not()
 
         statusHandler.removeCallbacksAndMessages(TIMEOUT_TOKEN)
         statusHandler.postAtTime(
-            { scheduleDiagnosticsRefresh(runSelfCheck = false) },
+            { scheduleRefresh(runSelfCheck = false) },
             TIMEOUT_TOKEN,
             SystemClock.uptimeMillis() + UNKNOWN_TIMEOUT_MS,
         )
-        scheduleDiagnosticsRefresh(runSelfCheck = true)
+        scheduleRefresh(runSelfCheck = true)
     }
 
     override fun onPause() {
@@ -168,6 +208,8 @@ class MainActivity : BaseActivity() {
     }
 
     override fun onDestroy() {
+        activeDialog?.dismiss()
+        activeDialog = null
         unsubscribeActivation?.invoke()
         unsubscribeActivation = null
         statusHandler.removeCallbacksAndMessages(null)
@@ -175,27 +217,30 @@ class MainActivity : BaseActivity() {
         super.onDestroy()
     }
 
-    /**
-     * 在后台线程采集探针、系统目标进程与实测无障碍读数，可选顺带执行端到端自检。
-     */
-    private fun scheduleDiagnosticsRefresh(runSelfCheck: Boolean) {
+    private fun scheduleRefresh(runSelfCheck: Boolean) {
         if (isFinishing || isDestroyed) return
         runCatching {
             diagExecutor.execute {
-                val snapshot = collectPanelSnapshot()
+                val quickSnap = DiagnosticsSnapshot.collect(applicationContext, lastVerdict)
+                lastSnapshot = quickSnap
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    applySnapshot(snapshot)
+                    if (!isFinishing && !isDestroyed) {
+                        renderSnapshot(quickSnap)
+                        maybeAutoRequestScope(quickSnap)
+                    }
                 }
-
                 if (runSelfCheck && selfCheckRunning.compareAndSet(false, true)) {
                     try {
                         val verdict = Activation.runSelfCheck(applicationContext)
-                        val afterSnapshot = collectPanelSnapshot()
+                        lastVerdict = verdict
+                        val finalSnap = DiagnosticsSnapshot.collect(applicationContext, verdict)
+                        lastSnapshot = finalSnap
                         runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            lastVerdict = verdict
-                            applySnapshot(afterSnapshot)
+                            if (!isFinishing && !isDestroyed) {
+                                renderSnapshot(finalSnap)
+                                maybeAutoRequestScope(finalSnap)
+                                maybeShowRebootReminderDialog(finalSnap)
+                            }
                         }
                     } finally {
                         selfCheckRunning.set(false)
@@ -205,78 +250,124 @@ class MainActivity : BaseActivity() {
         }
     }
 
-    private fun collectPanelSnapshot(): SelfCheckPanelSnapshot {
-        val ctx = applicationContext
-        val svc = Activation.current()
-        val probe = Activation.probeReport(ctx)
-        val sysTarget = Activation.querySystemServerTarget(svc)
-        val installedAfterBoot = Activation.installedAfterBoot(ctx)
-        val appBlockedCount = ConfigStore.read(ctx).size
+    private fun renderStaticTexts() {
+        val app = applicationContext
+        homeTitle.text = app.getString(R.string.app_name)
+        homeSubtitle.text = app.getString(R.string.home_subtitle)
 
-        val am = Activation.freshAccessibilityManager(ctx)
-        val managerText = if (am == null) {
-            "AccessibilityManager unavailable"
-        } else {
-            buildString {
-                append("isEnabled: ").append(am.isEnabled).append('\n')
-                val list = runCatching {
-                    am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-                }.getOrDefault(emptyList())
-                list.map { it.id }
-                    .sorted()
-                    .forEach { append("service: ").append(it).append('\n') }
-                append("touchExplorationEnabled: ").append(am.isTouchExplorationEnabled)
-            }
-        }
+        metricBlockedLabel.text = app.getString(R.string.metric_hidden_apps)
+        metricHitsLabel.text = app.getString(R.string.metric_masked_calls)
+        metricHealthLabel.text = app.getString(R.string.metric_self_check)
 
-        val secureText = buildString {
-            append("accessibility_enabled: ")
-            append(Activation.readSecureDirect(ctx, Settings.Secure.ACCESSIBILITY_ENABLED) ?: "<null>")
-            append('\n')
-            append("touch_exploration_enabled: ")
-            append(Activation.readSecureDirect(ctx, Settings.Secure.TOUCH_EXPLORATION_ENABLED) ?: "<null>")
-            append('\n')
-            append("enabled_accessibility_services:\n")
-            val services = Activation.readSecureDirect(ctx, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-            if (services.isNullOrEmpty()) {
-                append("  <empty>")
-            } else {
-                services.split(':')
-                    .filter { it.isNotBlank() }
-                    .sorted()
-                    .joinTo(this, separator = "\n") { "  $it" }
-            }
-        }
+        sectionFeatures.text = app.getString(R.string.section_core_features)
+        titleManageApps.text = app.getString(R.string.button_manage_apps)
+        descManageApps.text = app.getString(R.string.desc_manage_apps)
+        titleDiagnostics.text = app.getString(R.string.title_diagnostics_entry)
+        descDiagnostics.text = app.getString(R.string.desc_diagnostics_entry)
 
-        return SelfCheckPanelSnapshot(
-            probe = probe,
-            systemTarget = sysTarget,
-            installedAfterBoot = installedAfterBoot,
-            appSideBlockedCount = appBlockedCount,
-            managerText = managerText,
-            secureText = secureText,
-        )
+        sectionSettings.text = app.getString(R.string.section_preferences)
+        labelLogLevel.text = app.getString(R.string.label_log_level)
+        descLogLevel.text = app.getString(R.string.desc_log_level)
+        labelHideIcon.text = app.getString(R.string.switch_hide_icon)
+        descHideIcon.text = app.getString(R.string.desc_hide_icon)
+        labelLanguageRow.text = app.getString(R.string.label_language)
+        descLanguage.text = app.getString(R.string.desc_language)
+
+        sectionMore.text = app.getString(R.string.section_more)
+        titleAbout.text = app.getString(R.string.title_about_entry)
+        descAbout.text = app.getString(R.string.desc_about_entry)
+        textAboutVersion.text = "v${BuildConfig.VERSION_NAME}"
     }
 
-    private fun applySnapshot(snapshot: SelfCheckPanelSnapshot) {
-        lastProbe = snapshot.probe
-        lastSystemTarget = snapshot.systemTarget
+    private fun renderSnapshot(snap: DiagnosticsSnapshot) {
+        val app = applicationContext
+        val blockedCount = snap.probe.blockedCount ?: snap.appSideBlockedCount
 
-        val svc = Activation.current()
-        val hasScope = svc != null && Activation.hasSystemScope(svc)
-        renderStatus(Activation.state, hasScope, snapshot.probe, snapshot.systemTarget)
+        // 1. 顶部状态卡片的人话结论
+        when (snap.activationState) {
+            Activation.State.UNKNOWN -> {
+                styleBadge(statusBadge, app.getString(R.string.badge_checking), BadgeTone.NEUTRAL)
+                statusTitle.text = app.getString(R.string.status_checking)
+                statusTitle.setTextColor(getColor(R.color.text_primary))
+                statusSummary.text = app.getString(R.string.summary_checking)
+            }
+            Activation.State.INACTIVE -> {
+                styleBadge(statusBadge, app.getString(R.string.badge_inactive), BadgeTone.WARN)
+                statusTitle.text = app.getString(R.string.status_not_activated)
+                statusTitle.setTextColor(getColor(R.color.warn))
+                statusSummary.text = app.getString(R.string.summary_not_activated)
+            }
+            Activation.State.ACTIVE -> when {
+                !snap.hasScope -> {
+                    styleBadge(statusBadge, app.getString(R.string.badge_attention), BadgeTone.WARN)
+                    statusTitle.text = app.getString(R.string.status_scope_missing)
+                    statusTitle.setTextColor(getColor(R.color.warn))
+                    statusSummary.text = app.getString(
+                        if (scopePromptPending) R.string.summary_scope_requesting
+                        else R.string.summary_scope_missing,
+                    )
+                }
+                snap.configChannelError -> {
+                    styleBadge(statusBadge, app.getString(R.string.badge_attention), BadgeTone.WARN)
+                    statusTitle.text = app.getString(R.string.status_config_error)
+                    statusTitle.setTextColor(getColor(R.color.warn))
+                    statusSummary.text = app.getString(R.string.summary_config_error)
+                }
+                !snap.probe.answered && snap.systemTarget.found -> {
+                    styleBadge(statusBadge, app.getString(R.string.badge_attention), BadgeTone.WARN)
+                    statusTitle.text = app.getString(R.string.status_hook_intercepted)
+                    statusTitle.setTextColor(getColor(R.color.warn))
+                    statusSummary.text = app.getString(R.string.summary_hook_intercepted)
+                }
+                !snap.probe.answered -> {
+                    styleBadge(statusBadge, app.getString(R.string.badge_attention), BadgeTone.WARN)
+                    statusTitle.text = app.getString(R.string.status_server_unreachable)
+                    statusTitle.setTextColor(getColor(R.color.warn))
+                    statusSummary.text = app.getString(R.string.summary_server_unreachable)
+                }
+                !snap.probe.hookHealthy -> {
+                    styleBadge(statusBadge, app.getString(R.string.badge_attention), BadgeTone.WARN)
+                    statusTitle.text = app.getString(R.string.status_hook_failed)
+                    statusTitle.setTextColor(getColor(R.color.warn))
+                    statusSummary.text = app.getString(R.string.summary_hook_failed)
+                }
+                snap.verdict == SelfCheckVerdict.PARTIAL_AMS_EXPOSED ||
+                    (snap.probe.transportOverridden && snap.verdict != SelfCheckVerdict.EFFECTIVE) -> {
+                    styleBadge(statusBadge, app.getString(R.string.badge_attention), BadgeTone.WARN)
+                    statusTitle.text = app.getString(R.string.status_partial_conflict)
+                    statusTitle.setTextColor(getColor(R.color.warn))
+                    statusSummary.text = app.getString(R.string.summary_partial_conflict)
+                }
+                snap.verdict == SelfCheckVerdict.PARTIAL_SETTINGS_EXPOSED ||
+                    snap.verdict == SelfCheckVerdict.NOT_EFFECTIVE -> {
+                    styleBadge(statusBadge, app.getString(R.string.badge_attention), BadgeTone.WARN)
+                    statusTitle.text = app.getString(R.string.status_self_check_failed)
+                    statusTitle.setTextColor(getColor(R.color.warn))
+                    statusSummary.text = app.getString(R.string.summary_self_check_failed)
+                }
+                else -> {
+                    val hasApps = blockedCount > 0
+                    styleBadge(
+                        statusBadge,
+                        app.getString(if (hasApps) R.string.badge_healthy else R.string.badge_ready),
+                        BadgeTone.OK,
+                    )
+                    statusTitle.text = app.getString(R.string.status_activated)
+                    statusTitle.setTextColor(getColor(R.color.text_primary))
+                    statusSummary.text = if (hasApps) {
+                        app.getString(R.string.summary_activated_with_apps, blockedCount)
+                    } else {
+                        app.getString(R.string.summary_activated_empty)
+                    }
+                }
+            }
+        }
 
-        // 若热重载已将 system_server 更新到当前版本，不再误弹“需重启手机”横幅
-        val serverUpToDate = (snapshot.probe.answered && snapshot.probe.versionCode == BuildConfig.VERSION_CODE) ||
-            (snapshot.systemTarget.found &&
-                snapshot.systemTarget.state == HookedTarget.State.UP_TO_DATE &&
-                snapshot.systemTarget.loadedVersionCode == BuildConfig.VERSION_CODE.toLong())
-
-        val needRebootWarning = snapshot.installedAfterBoot && !serverUpToDate
-        warningReboot.visibility = if (needRebootWarning) View.VISIBLE else View.GONE
-        if (needRebootWarning) {
-            warningReboot.text = applicationContext.getString(
-                if (snapshot.probe.answered || snapshot.systemTarget.found) {
+        // 2. 未重启提醒横幅（覆盖安装更新未重启 / 首次激活或授权作用域尚未重启）
+        warningReboot.visibility = if (snap.needRebootWarning) View.VISIBLE else View.GONE
+        if (snap.needRebootWarning) {
+            warningReboot.text = app.getString(
+                if (snap.rebootReason == RebootReason.CODE_UPDATED) {
                     R.string.warning_need_reboot_loaded
                 } else {
                     R.string.warning_need_reboot
@@ -284,279 +375,220 @@ class MainActivity : BaseActivity() {
             )
         }
 
-        findViewById<TextView>(R.id.check_accessibility).text = snapshot.managerText
-        findViewById<TextView>(R.id.check_settings).text = snapshot.secureText
-        findViewById<TextView>(R.id.check_probe).text = describeProbe(
-            snapshot.probe,
-            snapshot.systemTarget,
-            snapshot.appSideBlockedCount,
+        // 3. 三格直观指标
+        metricBlockedValue.text = snap.appSideBlockedCount.toString()
+        metricHitsValue.text = if (snap.probe.answered) (snap.probe.hits ?: 0L).toString() else "-"
+        when {
+            snap.activationState == Activation.State.UNKNOWN -> {
+                metricHealthValue.text = "…"
+                metricHealthValue.setTextColor(getColor(R.color.text_secondary))
+            }
+            !snap.isOverallHealthy -> {
+                metricHealthValue.text = app.getString(R.string.metric_val_issue)
+                metricHealthValue.setTextColor(getColor(R.color.warn))
+            }
+            snap.verdict == SelfCheckVerdict.EFFECTIVE -> {
+                metricHealthValue.text = app.getString(R.string.metric_val_passed)
+                metricHealthValue.setTextColor(getColor(R.color.ok))
+            }
+            else -> {
+                metricHealthValue.text = app.getString(R.string.metric_val_standby)
+                metricHealthValue.setTextColor(getColor(R.color.ok))
+            }
+        }
+
+        // 4. 功能入口右侧角标
+        styleBadge(
+            badgeManageApps,
+            app.getString(R.string.badge_apps_count, snap.appSideBlockedCount),
+            BadgeTone.ACCENT,
         )
-    }
-
-    private fun renderTexts() {
-        val app = applicationContext
-        buttonApps.text = app.getString(R.string.button_manage_apps)
-        buttonCopyDiag.text = app.getString(R.string.button_copy_diagnostics)
-        linkProject.text = app.getString(R.string.link_project)
-        textAttribution.text = app.getString(R.string.about_attribution)
-        labelSelfCheck.text = app.getString(R.string.group_self_check)
-        labelAccessibility.text = app.getString(R.string.label_accessibility_state)
-        labelSettings.text = app.getString(R.string.label_settings_secure)
-        labelProbe.text = app.getString(R.string.label_system_server_side)
-        labelHideIcon.text = app.getString(R.string.switch_hide_icon)
-        labelLanguageRow.text = app.getString(R.string.label_language)
-
-        statusModule.text = app.getString(R.string.status_module, BuildConfig.VERSION_NAME)
-        statusSystem.text = app.getString(
-            R.string.status_system,
-            "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) ${Build.DISPLAY}",
-        )
-    }
-
-    private fun renderStatus(
-        state: Activation.State,
-        hasScope: Boolean,
-        probe: Activation.ProbeReport,
-        sysTarget: Activation.SystemTargetInfo,
-    ) {
-        val service = Activation.current()
-        val app = applicationContext
-        when (state) {
-            Activation.State.UNKNOWN -> {
-                statusTitle.text = app.getString(R.string.status_checking)
-                statusTitle.setTextColor(getColor(R.color.text_secondary))
+        when {
+            snap.activationState == Activation.State.UNKNOWN -> {
+                styleBadge(badgeDiagnostics, app.getString(R.string.badge_checking), BadgeTone.NEUTRAL)
             }
-            Activation.State.ACTIVE -> when {
-                !hasScope -> {
-                    statusTitle.text = app.getString(R.string.status_scope_missing)
-                    statusTitle.setTextColor(getColor(R.color.warn))
-                }
-                !probe.answered && sysTarget.found -> {
-                    // 框架明确报告模块已注入 system_server，但探针却收不到回应：说明 Settings 钩子被其他底层模块覆盖或定制系统改道
-                    statusTitle.text = app.getString(R.string.status_hook_intercepted)
-                    statusTitle.setTextColor(getColor(R.color.warn))
-                }
-                !probe.answered -> {
-                    statusTitle.text = app.getString(R.string.status_server_unreachable)
-                    statusTitle.setTextColor(getColor(R.color.warn))
-                }
-                !probe.hookHealthy -> {
-                    statusTitle.text = app.getString(R.string.status_hook_failed)
-                    statusTitle.setTextColor(getColor(R.color.warn))
-                }
-                lastVerdict == SelfCheckVerdict.PARTIAL_AMS_EXPOSED ||
-                    (probe.transportOverridden && lastVerdict != SelfCheckVerdict.EFFECTIVE) -> {
-                    statusTitle.text = app.getString(R.string.status_partial_conflict)
-                    statusTitle.setTextColor(getColor(R.color.warn))
-                }
-                lastVerdict == SelfCheckVerdict.PARTIAL_SETTINGS_EXPOSED ||
-                    lastVerdict == SelfCheckVerdict.NOT_EFFECTIVE -> {
-                    statusTitle.text = app.getString(R.string.status_self_check_failed)
-                    statusTitle.setTextColor(getColor(R.color.warn))
-                }
-                else -> {
-                    statusTitle.text = app.getString(R.string.status_activated)
-                    statusTitle.setTextColor(getColor(R.color.ok))
-                }
+            snap.isOverallHealthy -> {
+                styleBadge(badgeDiagnostics, app.getString(R.string.badge_diag_ok), BadgeTone.OK)
             }
-            Activation.State.INACTIVE -> {
-                statusTitle.text = app.getString(R.string.status_not_activated)
-                statusTitle.setTextColor(getColor(R.color.warn))
+            else -> {
+                styleBadge(badgeDiagnostics, app.getString(R.string.badge_diag_warn), BadgeTone.WARN)
             }
-        }
-
-        statusFramework.text = if (service == null) {
-            app.getString(R.string.status_framework, "-", "-", 0)
-        } else {
-            app.getString(R.string.status_framework, service.frameworkName, service.frameworkVersion, service.apiVersion)
-        }
-
-        statusServer.text = when {
-            probe.answered -> app.getString(
-                R.string.label_server_state,
-                app.getString(R.string.server_loaded, probe.pid ?: -1),
-            )
-            sysTarget.found -> app.getString(
-                R.string.label_server_state,
-                app.getString(R.string.server_injected_no_probe, sysTarget.pid ?: -1),
-            )
-            else -> app.getString(
-                R.string.label_server_state,
-                app.getString(R.string.server_not_loaded),
-            )
         }
     }
 
-    private fun describeProbe(
-        probe: Activation.ProbeReport,
-        sysTarget: Activation.SystemTargetInfo,
-        appSideCount: Int,
-    ): String {
-        val app = applicationContext
-        if (!probe.answered) {
-            return if (sysTarget.found) {
-                app.getString(
-                    R.string.probe_injected_but_no_answer,
-                    sysTarget.pid ?: -1,
-                    sysTarget.state?.name ?: "-",
-                )
-            } else {
-                app.getString(R.string.probe_no_answer)
-            }
-        }
-
-        return buildString {
-            val divider = "\n$DIVIDER\n"
-
-            var hookLines = 0
-            probe.addClientStatus?.let {
-                append(app.getString(R.string.probe_hook_add_client, hookStatusText(it))).append('\n')
-                hookLines++
-            }
-            probe.serviceListStatus?.let {
-                append(app.getString(R.string.probe_hook_service_list, hookStatusText(it))).append('\n')
-                hookLines++
-            }
-            probe.transportStatus?.let {
-                append(app.getString(R.string.probe_hook_transport, hookStatusText(it))).append('\n')
-                hookLines++
-            }
-            probe.settingsProviderStatus?.let {
-                append(app.getString(R.string.probe_hook_settings_provider, hookStatusText(it))).append('\n')
-                hookLines++
-            }
-            if (probe.transportOverridden) {
-                append(app.getString(R.string.probe_transport_overridden)).append('\n')
-                hookLines++
-            }
-
-            val status = buildString {
-                probe.pid?.let {
-                    append(app.getString(R.string.probe_pid, it)).append('\n')
-                }
-                probe.blockedCount?.let {
-                    append(app.getString(R.string.probe_blocked, it)).append('\n')
-                    append(app.getString(R.string.probe_list_compare, appSideCount, it)).append('\n')
-                    if (appSideCount != it) {
-                        append(app.getString(R.string.probe_list_out_of_sync)).append('\n')
-                    }
-                }
-                if (probe.queries != null || probe.hits != null) {
-                    append(app.getString(R.string.probe_counters, probe.queries ?: 0L, probe.hits ?: 0L)).append('\n')
-                }
-                probe.resolver?.takeIf { it.isNotBlank() }?.let {
-                    append(app.getString(R.string.probe_resolver, it)).append('\n')
-                }
-                probe.resolverError?.takeIf { it.isNotBlank() }?.let {
-                    append("resolverError: ").append(it).append('\n')
-                }
-            }
-            if (hookLines > 0 && status.isNotEmpty()) append(divider)
-            append(status)
-            if (status.isNotEmpty()) append(divider)
-
-            append(app.getString(R.string.probe_line_raw)).append('\n')
-            append(probe.raw ?: "")
-        }
-    }
-
-    private fun hookStatusText(status: String): String {
-        val app = applicationContext
-        return when {
-            status == "ok" -> app.getString(R.string.hook_status_ok)
-            status == "pending" -> app.getString(R.string.hook_status_unknown)
-            status.startsWith("call(") || status.startsWith("query(") -> app.getString(R.string.hook_status_ok)
-            status.contains("MISSING") -> app.getString(R.string.hook_status_missing)
-            status.contains("FAILED") -> app.getString(R.string.hook_status_failed)
-            status.contains("not found") -> app.getString(R.string.hook_status_class_missing)
-            status.contains("not installed") -> app.getString(R.string.hook_status_failed)
-            else -> status
-        }
-    }
-
-    private fun copyDiagnostics() {
-        val app = applicationContext
-        val service = Activation.current()
-        val probe = lastProbe ?: Activation.probeReport(this)
-        val sysTarget = lastSystemTarget ?: Activation.querySystemServerTarget(service)
-        lastProbe = probe
-        lastSystemTarget = sysTarget
-
-        val uptimeSeconds = SystemClock.elapsedRealtime() / 1000
-        val text = buildString {
-            append("HideAccessibility ").append(BuildConfig.VERSION_NAME)
-            append(" (versionCode ").append(BuildConfig.VERSION_CODE).append(")\n")
-            append("Android ").append(Build.VERSION.RELEASE)
-            append(" (API ").append(Build.VERSION.SDK_INT).append(")\n")
-            append("Build: ").append(Build.DISPLAY).append('\n')
-            append("Fingerprint: ").append(Build.FINGERPRINT).append('\n')
-            append("Framework: ")
-            if (service == null) {
-                append("not connected")
-            } else {
-                append(service.frameworkName).append(' ')
-                    .append(service.frameworkVersion).append(" (API ").append(service.apiVersion).append(')')
-            }
-            append('\n')
-            append("Scope system/android: ")
-                .append(service != null && Activation.hasSystemScope(service)).append('\n')
-            append("Config channel: ").append(ConfigStore.channelState).append('\n')
-            append("Framework target (system_server): ")
-            if (!sysTarget.queried) {
-                append("not queried\n")
-            } else if (!sysTarget.found) {
-                append("NOT IN RUNNING TARGETS\n")
-            } else {
-                append("found (proc=").append(sysTarget.processName ?: "?")
-                    .append(", pid=").append(sysTarget.pid ?: -1)
-                    .append(", state=").append(sysTarget.state?.name ?: "?")
-                    .append(", loadedVersion=").append(sysTarget.loadedVersionCode ?: -1L)
-                    .append(")\n")
-            }
-            append("Uptime: ").append(uptimeSeconds / 3600).append("h ")
-                .append(uptimeSeconds % 3600 / 60).append("m\n")
-            append("Installed after boot: ").append(Activation.installedAfterBoot(this@MainActivity)).append('\n')
-            append("Hidden list (app side): ").append(ConfigStore.read(this@MainActivity).size)
-                .append(" package(s)\n")
-            append("system_server probe: ").append(if (probe.answered) "answered" else "NO ANSWER").append('\n')
-            if (probe.answered) {
-                append("  probeVia=").append(probe.probeVia ?: "-").append('\n')
-                append("  serverVersionCode=").append(probe.versionCode ?: -1).append('\n')
-                append("  hook=").append(probe.hook ?: "-").append('\n')
-                append("  pid=").append(probe.pid ?: -1).append('\n')
-                append("  blockedCount=").append(probe.blockedCount ?: 0).append('\n')
-                append("  blockedSelf=").append(if (probe.blockedSelf) 1 else 0).append('\n')
-                append("  queries=").append(probe.queries ?: 0L)
-                    .append(" hits=").append(probe.hits ?: 0L).append('\n')
-                append("  resolver=").append(probe.resolver ?: "-").append('\n')
-                probe.resolverError?.let { append("  resolverError=").append(it).append('\n') }
-            } else {
-                append("  (Settings probe did not answer; check Framework target above for injection vs hook conflict)\n")
-            }
-            append("self-check verdict: ").append(lastVerdict.name).append('\n')
-        }
-
-        val clipboard = getSystemService(ClipboardManager::class.java)
-        if (clipboard == null) {
-            toast(app.getString(R.string.diag_copy_failed, "clipboard unavailable"))
-            return
-        }
-        runCatching {
-            clipboard.setPrimaryClip(ClipData.newPlainText("HideAccessibility diagnostics", text))
-        }.onSuccess {
-            toast(app.getString(R.string.diag_copied))
-        }.onFailure {
-            toast(app.getString(R.string.diag_copy_failed, it.message ?: ""))
+    private fun onStatusCardClicked() {
+        val snap = lastSnapshot ?: return
+        if (snap.activationState == Activation.State.ACTIVE && !snap.hasScope) {
+            triggerScopeRequest(manual = true)
+        } else if (!snap.isOverallHealthy) {
+            openDiagnostics()
         }
     }
 
     private fun openApps() {
         val service = Activation.current()
+        val serverLoaded = lastSnapshot?.let { it.probe.answered || it.systemTarget.found } == true
         when {
-            service == null -> toast(getString(R.string.status_not_activated))
-            !Activation.hasSystemScope(service) -> toast(getString(R.string.status_scope_missing))
+            service == null -> toast(applicationContext.getString(R.string.status_not_activated))
+            !Activation.hasSystemScope(service, serverAlreadyLoaded = serverLoaded) -> {
+                triggerScopeRequest(manual = true)
+            }
             else -> startActivity(Intent(this, AppsActivity::class.java))
         }
+    }
+
+    private fun maybeAutoRequestScope(snap: DiagnosticsSnapshot) {
+        if (snap.activationState != Activation.State.ACTIVE || snap.hasScope) return
+        if (!autoScopeRequestedThisProcess.compareAndSet(false, true)) return
+        triggerScopeRequest(manual = false)
+    }
+
+    private fun triggerScopeRequest(manual: Boolean) {
+        val service = Activation.current() ?: return
+        if (!scopeRequestInFlight.compareAndSet(false, true)) {
+            if (manual) {
+                toast(applicationContext.getString(R.string.scope_request_posted_toast))
+            }
+            return
+        }
+        val app = applicationContext
+        Activation.requestSystemScope(
+            service = service,
+            onPromptPosted = {
+                scopePromptPending = true
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        lastSnapshot?.let { renderSnapshot(it) }
+                        toast(app.getString(R.string.scope_request_posted_toast))
+                    }
+                }
+            },
+            onResult = { outcome, detail ->
+                scopeRequestInFlight.set(false)
+                scopePromptPending = false
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    when (outcome) {
+                        ScopeRequestOutcome.ALREADY_GRANTED -> {
+                            scheduleRefresh(runSelfCheck = true)
+                        }
+                        ScopeRequestOutcome.APPROVED -> {
+                            // 授权成功后系统服务尚未注入，避免紧接着弹第二次重启提示框
+                            lastPromptedRebootReason = RebootReason.FIRST_LOAD_PENDING
+                            scheduleRefresh(runSelfCheck = false)
+                            showInfoDialog(
+                                title = app.getString(R.string.scope_approved_dialog_title),
+                                message = app.getString(R.string.scope_approved_dialog_message),
+                            )
+                        }
+                        ScopeRequestOutcome.NEEDS_MANUAL_IN_MANAGER -> {
+                            scheduleRefresh(runSelfCheck = false)
+                            showInfoDialog(
+                                title = app.getString(R.string.scope_manual_dialog_title),
+                                message = app.getString(
+                                    R.string.scope_manual_dialog_message,
+                                    detail ?: "system",
+                                ),
+                            )
+                        }
+                        ScopeRequestOutcome.DENIED_OR_DISMISSED -> {
+                            scheduleRefresh(runSelfCheck = false)
+                            toast(app.getString(R.string.scope_denied_toast))
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private fun maybeShowRebootReminderDialog(snap: DiagnosticsSnapshot) {
+        val reason = snap.rebootReason
+        if (reason == RebootReason.NONE) {
+            lastPromptedRebootReason = RebootReason.NONE
+            return
+        }
+        if (reason == lastPromptedRebootReason) return
+        lastPromptedRebootReason = reason
+
+        val app = applicationContext
+        val message = when (reason) {
+            RebootReason.FIRST_LOAD_PENDING -> app.getString(R.string.reboot_dialog_first_load)
+            RebootReason.CODE_UPDATED -> app.getString(R.string.reboot_dialog_code_updated)
+            RebootReason.NONE -> return
+        }
+        showInfoDialog(
+            title = app.getString(R.string.reboot_dialog_title),
+            message = message,
+        )
+    }
+
+    private fun showInfoDialog(title: String, message: String) {
+        if (isFinishing || isDestroyed) return
+        activeDialog?.dismiss()
+        activeDialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton(applicationContext.getString(R.string.ok_got_it), null)
+            .show()
+    }
+
+    private fun openDiagnostics() {
+        startActivity(Intent(this, DiagnosticsActivity::class.java))
+    }
+
+    // ------------------------------------------------------------------ 日志等级
+
+    private fun renderLogLevel() {
+        val level = ConfigStore.readLogLevel(applicationContext)
+        textLogLevelValue.text = shortLogLevelLabel(level)
+    }
+
+    private fun shortLogLevelLabel(level: LogLevel): String {
+        val app = applicationContext
+        return when (level) {
+            LogLevel.OFF -> app.getString(R.string.log_level_short_off)
+            LogLevel.ERROR -> app.getString(R.string.log_level_short_error)
+            LogLevel.INFO -> app.getString(R.string.log_level_short_info)
+            LogLevel.DEBUG -> app.getString(R.string.log_level_short_debug)
+        }
+    }
+
+    private fun fullLogLevelLabel(level: LogLevel): String {
+        val app = applicationContext
+        return when (level) {
+            LogLevel.OFF -> app.getString(R.string.log_level_off)
+            LogLevel.ERROR -> app.getString(R.string.log_level_error)
+            LogLevel.INFO -> app.getString(R.string.log_level_info)
+            LogLevel.DEBUG -> app.getString(R.string.log_level_debug)
+        }
+    }
+
+    private fun showLogLevelDialog() {
+        val app = applicationContext
+        val levels = listOf(LogLevel.ERROR, LogLevel.OFF, LogLevel.INFO, LogLevel.DEBUG)
+        val labels = levels.map { fullLogLevelLabel(it) }.toTypedArray()
+        val current = levels.indexOf(ConfigStore.readLogLevel(app)).coerceAtLeast(0)
+
+        AlertDialog.Builder(this)
+            .setTitle(app.getString(R.string.label_log_level))
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                dialog.dismiss()
+                val chosen = levels[which]
+                diagExecutor.execute {
+                    val synced = ConfigStore.writeLogLevel(app, chosen)
+                    if (synced) {
+                        // 立刻催促 system_server 按新日志等级生效，无需重启
+                        Activation.probeSystemSide(app)
+                    }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        renderLogLevel()
+                        toast(app.getString(R.string.log_level_updated_toast, shortLogLevelLabel(chosen)))
+                    }
+                }
+            }
+            .setNegativeButton(app.getString(R.string.cancel), null)
+            .show()
     }
 
     // ------------------------------------------------------------------ 桌面图标
@@ -583,13 +615,13 @@ class MainActivity : BaseActivity() {
     // ------------------------------------------------------------------ 语言
 
     private fun renderLanguage() {
-        languageRow.text = LocaleHelper.labelOf(applicationContext, LocaleHelper.currentTag(this))
-        languageRow.alpha = if (LocaleHelper.isSupported) 1f else 0.5f
+        textLanguageValue.text = LocaleHelper.labelOf(applicationContext, LocaleHelper.currentTag(this))
+        textLanguageValue.alpha = if (LocaleHelper.isSupported) 1f else 0.5f
     }
 
     private fun showLanguageDialog() {
         if (!LocaleHelper.isSupported) {
-            toast(getString(R.string.language_unsupported))
+            toast(applicationContext.getString(R.string.language_unsupported))
             return
         }
         val app = applicationContext
@@ -597,26 +629,28 @@ class MainActivity : BaseActivity() {
         val labels = tags.map { LocaleHelper.labelOf(app, it) }.toTypedArray()
         val current = tags.indexOf(LocaleHelper.currentTag(this)).coerceAtLeast(0)
         AlertDialog.Builder(this)
-            .setTitle(R.string.label_language)
+            .setTitle(app.getString(R.string.label_language))
             .setSingleChoiceItems(labels, current) { dialog, which ->
                 dialog.dismiss()
                 LocaleHelper.apply(this, tags[which])
                 renderAfterLocaleChange()
             }
-            .setNegativeButton(android.R.string.cancel, null)
+            .setNegativeButton(app.getString(R.string.cancel), null)
             .show()
     }
 
     private fun renderAfterLocaleChange() {
-        renderTexts()
+        renderStaticTexts()
+        renderLogLevel()
         renderLanguage()
-        scheduleDiagnosticsRefresh(runSelfCheck = false)
+        scheduleRefresh(runSelfCheck = false)
         statusHandler.removeCallbacksAndMessages(LOCALE_REFRESH_TOKEN)
         statusHandler.postAtTime(
             {
-                renderTexts()
+                renderStaticTexts()
+                renderLogLevel()
                 renderLanguage()
-                scheduleDiagnosticsRefresh(runSelfCheck = false)
+                scheduleRefresh(runSelfCheck = false)
             },
             LOCALE_REFRESH_TOKEN,
             SystemClock.uptimeMillis() + LOCALE_REFRESH_DELAY_MS,
@@ -626,11 +660,16 @@ class MainActivity : BaseActivity() {
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 
     private companion object {
-        const val PROJECT_URL = "https://github.com/yuuki324/HideAccessibility"
-        val DIVIDER = "—".repeat(28)
         const val UNKNOWN_TIMEOUT_MS = 1_500L
         const val LOCALE_REFRESH_DELAY_MS = 300L
         val LOCALE_REFRESH_TOKEN = Any()
         val TIMEOUT_TOKEN = Any()
+
+        /** 每个应用进程会话自动申请一次缺失作用域，避免界面往返时重复刷通知栏 */
+        val autoScopeRequestedThisProcess = AtomicBoolean(false)
+
+        /** 记录本次进程会话内已弹窗提示过的重启原因，避免每次返回主页重复打断操作 */
+        @Volatile
+        var lastPromptedRebootReason: RebootReason = RebootReason.NONE
     }
 }

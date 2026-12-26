@@ -22,6 +22,7 @@ package app.hide.accessibility.hook
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ContentProvider
+import android.content.pm.ApplicationInfo
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -31,6 +32,7 @@ import android.os.Process
 import app.hide.accessibility.BuildConfig
 import app.hide.accessibility.Const
 import app.hide.accessibility.data.ConfigStore
+import app.hide.accessibility.data.LogLevel
 import app.hide.accessibility.utils.PackageNames
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
@@ -121,7 +123,7 @@ class FrameworkHooks(
         val clazz = findClass("com.android.providers.settings.SettingsProvider", providerClassLoader)
         if (clazz == null) {
             settingsProviderNote = "SettingsProvider: class not found"
-            ModuleLog.w(tag, "SettingsProvider class not found in $providerClassLoader")
+            ModuleLog.w(tag) { "SettingsProvider class not found in $providerClassLoader" }
             return settingsProviderNote
         }
 
@@ -174,7 +176,7 @@ class FrameworkHooks(
         } else {
             "SettingsProvider: " + hooked.joinToString(",")
         }
-        ModuleLog.i(tag, "SettingsProvider hooks -> $settingsProviderNote")
+        ModuleLog.i(tag) { "SettingsProvider hooks -> $settingsProviderNote" }
         return settingsProviderNote
     }
 
@@ -252,6 +254,57 @@ class FrameworkHooks(
             results += if (okCount > 0) "getEnabledAccessibilityServiceList:ok" else "getEnabledAccessibilityServiceList:FAILED"
         }
 
+        // 3. getInstalledAccessibilityServiceList: 针对通过 <queries> 枚举无障碍服务的风控/反作弊检测，
+        //    对受限调用方仅保留系统预装无障碍服务（如 TalkBack），剔除全部用户安装的第三方无障碍工具，
+        //    既隐藏第三方辅助工具，又避免返回完全空列表触发「ROM 异常」特征检测。
+        val installedListMethods = clazz.declaredMethods.filter { it.name == "getInstalledAccessibilityServiceList" }
+        if (installedListMethods.isNotEmpty()) {
+            var okCount = 0
+            for (method in installedListMethods) {
+                val returnType = method.returnType
+                if (hookAround(method) { chain ->
+                        val orig = proceedOriginal(chain)
+                        val caller = CallerGuard.blockedCallerOrNull() ?: return@hookAround orig
+                        filterSystemOnlyServices(orig, returnType, caller)
+                    }
+                ) {
+                    okCount++
+                }
+            }
+            if (okCount > 0) results += "installedList:ok"
+        }
+
+        // 4. getAccessibilityShortcutTargets (Android 11+): 防止直接调 IAccessibilityManager 读取音量键/悬浮钮绑定的无障碍组件名
+        clazz.declaredMethods
+            .filter { it.name == "getAccessibilityShortcutTargets" && List::class.java.isAssignableFrom(it.returnType) }
+            .forEach { method ->
+                hookAround(method) { chain ->
+                    val caller = CallerGuard.blockedCallerOrNull()
+                    if (caller != null) {
+                        Diagnostics.reportHit(caller, "getAccessibilityShortcutTargets")
+                        Collections.emptyList<String>()
+                    } else {
+                        proceedOriginal(chain)
+                    }
+                }
+            }
+
+        // 5. getWindowToken / isAudioDescriptionByDefaultEnabled: 消除底层 Binder 直连探测无障碍活跃态的侧信道
+        clazz.declaredMethods
+            .filter { it.name == "getWindowToken" && !it.returnType.isPrimitive }
+            .forEach { method ->
+                hookAround(method) { chain ->
+                    if (CallerGuard.blockedCallerOrNull() != null) null else proceedOriginal(chain)
+                }
+            }
+        clazz.declaredMethods
+            .filter { it.name == "isAudioDescriptionByDefaultEnabled" && it.returnType == java.lang.Boolean.TYPE }
+            .forEach { method ->
+                hookAround(method) { chain ->
+                    if (CallerGuard.blockedCallerOrNull() != null) false else proceedOriginal(chain)
+                }
+            }
+
         return results.joinToString(",")
     }
 
@@ -278,7 +331,7 @@ class FrameworkHooks(
         if (callCandidates.isEmpty()) {
             ModuleLog.e(tag, "ContentProvider\$Transport#call not found")
         } else {
-            ModuleLog.i(tag, "Transport#call candidates: " + callCandidates.joinToString { signatureOf(it) })
+            ModuleLog.i(tag) { "Transport#call candidates: " + callCandidates.joinToString { signatureOf(it) } }
             for (method in callCandidates) {
                 val spec = resolveTransportCallSpec(method) ?: continue
                 if (hookAround(method) { chain ->
@@ -491,27 +544,39 @@ class FrameworkHooks(
 
         // 3. GET_secure 快速键过滤：非无障碍相关键不查 UID、不碰缓存，直接放行
         if (callMethod == CALL_METHOD_GET_SECURE) {
-            val replacement = replacementForSecureKey(key) ?: return proceedOriginal(chain)
+            val action = classifySecureKey(key)
+            if (action == SecureKeyAction.PASS) return proceedOriginal(chain)
             val result = proceedOriginal(chain)
             return try {
                 val bundle = result as? Bundle ?: return result
+                val realValue = bundle.getString(VALUE_KEY)
+                // 自然基线原则：原本就是 null 或已是 "0" 的键原样透传，绝不凭空伪造出该 ROM 原本不存在的设置项
+                val needSpoof = when (action) {
+                    SecureKeyAction.CLEAR_TO_NULL -> realValue != null
+                    SecureKeyAction.ZERO_WHEN_ACTIVE -> !realValue.isNullOrEmpty() && realValue != "0"
+                    SecureKeyAction.PASS -> false
+                }
+                if (!needSpoof) return result
+
                 val caller = CallerGuard.blockedCallerOrNull()
-                if (probeBudget.getAndUpdate { if (it > 0) it - 1 else it } > 0) {
-                    ModuleLog.i(
-                        tag,
-                        "GET_secure($via) key=$key caller=${CallerGuard.lastCaller ?: "?"} blocked=${caller != null}",
-                    )
+                if (ModuleLog.isEnabled(LogLevel.DEBUG) &&
+                    probeBudget.getAndUpdate { if (it > 0) it - 1 else it } > 0
+                ) {
+                    ModuleLog.d(tag) {
+                        "GET_secure($via) key=$key caller=${CallerGuard.lastCaller ?: "?"} blocked=${caller != null}"
+                    }
                 }
                 if (caller == null) return result
                 Diagnostics.reportHit(caller, "GET_secure($key)")
-                buildSpoofedValueBundle(bundle, replacement)
+                val spoofed = if (action == SecureKeyAction.CLEAR_TO_NULL) null else "0"
+                buildSpoofedValueBundle(bundle, spoofed)
             } catch (t: Throwable) {
                 ModuleLog.eThrottled("post_get_secure", tag, "GET_secure post-hook failed", t)
                 result
             }
         }
 
-        // 4. LIST_secure：防检测器批量拉取全部 secure 设置项
+        // 4. LIST_secure：防检测器批量拉取全部 secure 设置项（保持与 GET_secure / QUERY_secure 完全一致）
         val result = proceedOriginal(chain)
         return try {
             val bundle = result as? Bundle ?: return result
@@ -523,11 +588,20 @@ class FrameworkHooks(
                 val sep = line.indexOf('=')
                 if (sep > 0) {
                     val itemKey = line.substring(0, sep)
-                    val rep = replacementForSecureKey(itemKey)
-                    if (rep != null) {
-                        sanitized.add("$itemKey=$rep")
-                        changed = true
-                        continue
+                    val itemVal = line.substring(sep + 1)
+                    when (classifySecureKey(itemKey)) {
+                        SecureKeyAction.CLEAR_TO_NULL -> {
+                            changed = true
+                            continue
+                        }
+                        SecureKeyAction.ZERO_WHEN_ACTIVE -> {
+                            if (itemVal.isNotEmpty() && itemVal != "0") {
+                                sanitized.add("$itemKey=0")
+                                changed = true
+                                continue
+                            }
+                        }
+                        SecureKeyAction.PASS -> Unit
                     }
                 }
                 sanitized.add(line)
@@ -559,7 +633,7 @@ class FrameworkHooks(
         }
         // content://settings/secure/<specific_key>：若明确查的是无关设置项，直接放行
         val explicitKey = if (segments.size >= 2) segments[1] else null
-        if (explicitKey != null && replacementForSecureKey(explicitKey) == null) {
+        if (explicitKey != null && classifySecureKey(explicitKey) == SecureKeyAction.PASS) {
             return proceedOriginal(chain)
         }
 
@@ -617,14 +691,21 @@ class FrameworkHooks(
         cursor.moveToPosition(-1)
         while (cursor.moveToNext()) {
             val rowKey = explicitKey ?: cursor.getString(nameIdx)
-            val replacement = replacementForSecureKey(rowKey)
-            if (replacement != null) modified = true
+            val action = classifySecureKey(rowKey)
+            if (action == SecureKeyAction.CLEAR_TO_NULL) {
+                // 组件名列表键在干净出厂设备上不存在对应行，直接剔除整行以与 GET_secure(null) / LIST_secure 保持 100% 一致
+                modified = true
+                continue
+            }
+            val curVal = if (action == SecureKeyAction.ZERO_WHEN_ACTIVE) cursor.getString(valueIdx) else null
+            val zeroRow = action == SecureKeyAction.ZERO_WHEN_ACTIVE && !curVal.isNullOrEmpty() && curVal != "0"
+            if (zeroRow) modified = true
 
             val row = arrayOfNulls<Any>(outColumns.size)
             for (i in outColumns.indices) {
                 val colName = outColumns[i]
-                if (replacement != null && colName == COL_VALUE) {
-                    row[i] = replacement
+                if (zeroRow && colName == COL_VALUE) {
+                    row[i] = "0"
                 } else {
                     val srcIdx = outColIndices[i]
                     row[i] = readCursorCell(cursor, srcIdx)
@@ -674,7 +755,7 @@ class FrameworkHooks(
      * 同时剥离 `_track_generation` / `_generation` 并将 `_generation_index` 置为 `-1`，
      * 使客户端 `Settings.NameValueCache` 不会把伪造值或真值写入永久 ashmem 缓存。
      */
-    private fun buildSpoofedValueBundle(original: Bundle, replacement: String): Bundle =
+    private fun buildSpoofedValueBundle(original: Bundle, replacement: String?): Bundle =
         Bundle(original).apply {
             remove(TRACK_GENERATION_KEY)
             remove(GENERATION_KEY)
@@ -682,11 +763,17 @@ class FrameworkHooks(
             putInt(GENERATION_INDEX_KEY, -1)
         }
 
-    private fun replacementForSecureKey(key: String?): String? = when (key) {
-        ENABLED_ACCESSIBILITY_SERVICES -> ""
-        ACCESSIBILITY_ENABLED -> "0"
-        TOUCH_EXPLORATION_ENABLED -> "0"
-        else -> null
+    private enum class SecureKeyAction {
+        PASS,
+        /** 存储无障碍组件名的键：伪装为 `null`（并在 LIST / Cursor 中移除该行），模拟从未配置第三方无障碍服务的出厂基线 */
+        CLEAR_TO_NULL,
+        /** 无障碍功能开关与超时键：仅在真值非空且非 `"0"` 时改写为 `"0"`，绝不伪造原本不存在的键 */
+        ZERO_WHEN_ACTIVE,
+    }
+
+    private fun classifySecureKey(key: String?): SecureKeyAction {
+        if (key.isNullOrEmpty()) return SecureKeyAction.PASS
+        return SECURE_KEY_ACTIONS[key] ?: SecureKeyAction.PASS
     }
 
     private fun isSettingsTransportInstance(thisObj: Any?, outerField: Field?): Boolean {
@@ -735,12 +822,15 @@ class FrameworkHooks(
                 append("hook=").append(currentHookSummary(multiline = false)).append('\n')
                 append("probeVia=").append(via).append('\n')
                 append("versionCode=").append(BuildConfig.VERSION_CODE).append('\n')
+                append("versionName=").append(BuildConfig.VERSION_NAME).append('\n')
+                append("loadedAt=").append(ModuleEntry.loadedAtWallMs).append('\n')
                 append("pid=").append(Process.myPid()).append('\n')
                 append("caller=").append(caller).append('\n')
                 append("blockedCount=").append(snapshot.size).append('\n')
                 append("blockedSelf=").append(if (selfBlocked) "1" else "0").append('\n')
                 append("queries=").append(CallerGuard.queries.get()).append('\n')
                 append("hits=").append(CallerGuard.hits.get()).append('\n')
+                append("logLevel=").append(ModuleLog.level.name).append('\n')
                 append("resolver=").append(PackageNames.resolutionPath)
                 PackageNames.lastError?.let { err ->
                     append('\n').append("resolverError=").append(err.replace('\n', ' '))
@@ -779,7 +869,7 @@ class FrameworkHooks(
                         chain.proceed()
                     }
                 }
-            ModuleLog.i(tag, "hooked $sig")
+            ModuleLog.i(tag) { "hooked $sig" }
             true
         } catch (t: Throwable) {
             ModuleLog.e(tag, "install hook $sig failed", t)
@@ -796,6 +886,49 @@ class FrameworkHooks(
         java.lang.Float.TYPE, java.lang.Float::class.java -> 0f
         java.lang.Double.TYPE, java.lang.Double::class.java -> 0.0
         else -> null
+    }
+
+    private fun filterSystemOnlyServices(
+        orig: Any?,
+        returnType: Class<*>,
+        caller: String,
+    ): Any? = try {
+        val rawList: List<*>? = when {
+            orig == null -> null
+            orig is List<*> -> orig
+            orig.javaClass.name == "android.content.pm.ParceledListSlice" ->
+                orig.javaClass.getMethod("getList").invoke(orig) as? List<*>
+            else -> null
+        }
+        if (rawList.isNullOrEmpty()) {
+            orig
+        } else {
+            val sysMask = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+            val filtered = ArrayList<AccessibilityServiceInfo>(rawList.size)
+            var removedAny = false
+            for (item in rawList) {
+                val info = item as? AccessibilityServiceInfo ?: continue
+                val appInfo = info.resolveInfo?.serviceInfo?.applicationInfo
+                if (appInfo != null && (appInfo.flags and sysMask) != 0) {
+                    filtered.add(info)
+                } else {
+                    removedAny = true
+                }
+            }
+            if (!removedAny) {
+                orig
+            } else {
+                Diagnostics.reportHit(caller, "getInstalledAccessibilityServiceList")
+                if (returnType.name == "android.content.pm.ParceledListSlice") {
+                    returnType.getConstructor(List::class.java).newInstance(filtered)
+                } else {
+                    filtered
+                }
+            }
+        }
+    } catch (t: Throwable) {
+        ModuleLog.eThrottled("filter_installed_a11y", tag, "filterSystemOnlyServices failed", t)
+        orig
     }
 
     private fun emptyServiceListFor(returnType: Class<*>): Any? {
@@ -817,7 +950,7 @@ class FrameworkHooks(
 
     private fun findClass(name: String, loader: ClassLoader?): Class<*>? =
         runCatching { Class.forName(name, false, loader) }
-            .onFailure { ModuleLog.w(tag, "Class.forName($name) failed: ${it.message}") }
+            .onFailure { ModuleLog.w(tag) { "Class.forName($name) failed: ${it.message}" } }
             .getOrNull()
 
     private fun signatureOf(executable: Executable): String =
@@ -829,9 +962,6 @@ class FrameworkHooks(
         const val CALL_METHOD_GET_SECURE = "GET_secure"
         const val CALL_METHOD_LIST_SECURE = "LIST_secure"
         const val RESULT_SETTINGS_LIST_KEY = "result_settings_list"
-        const val ENABLED_ACCESSIBILITY_SERVICES = "enabled_accessibility_services"
-        const val ACCESSIBILITY_ENABLED = "accessibility_enabled"
-        const val TOUCH_EXPLORATION_ENABLED = "touch_exploration_enabled"
         const val COL_NAME = "name"
         const val COL_VALUE = "value"
         const val VALUE_KEY = "value"
@@ -839,5 +969,30 @@ class FrameworkHooks(
         const val GENERATION_KEY = "_generation"
         const val TRACK_GENERATION_KEY = "_track_generation"
         const val PER_USER_RANGE = 100_000
+
+        /** 单次哈希查表完成全部无障碍相关 Settings.Secure 键分类（容量 64，负载 < 0.35，热路径极低碰撞） */
+        val SECURE_KEY_ACTIONS: Map<String, SecureKeyAction> = HashMap<String, SecureKeyAction>(64).apply {
+            // 会直接暴露已启用/已授权/快捷方式绑定无障碍组件名的键 → 清除为 null
+            put("enabled_accessibility_services", SecureKeyAction.CLEAR_TO_NULL)
+            put("touch_exploration_granted_accessibility_services", SecureKeyAction.CLEAR_TO_NULL)
+            put("accessibility_shortcut_target_service", SecureKeyAction.CLEAR_TO_NULL)
+            put("accessibility_button_targets", SecureKeyAction.CLEAR_TO_NULL)
+            put("accessibility_qs_targets", SecureKeyAction.CLEAR_TO_NULL)
+            put("accessibility_direct_access_target_service", SecureKeyAction.CLEAR_TO_NULL)
+
+            // 会暴露无障碍子功能开启状态或自定义无障碍超时读数的键 → 活跃时归零为 "0"
+            put("accessibility_enabled", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("touch_exploration_enabled", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("accessibility_display_inversion_enabled", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("accessibility_display_daltonizer_enabled", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("accessibility_display_magnification_enabled", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("accessibility_display_magnification_navbar_enabled", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("accessibility_autoclick_enabled", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("high_text_contrast_enabled", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("speak_password", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("enabled_accessibility_audio_description_by_default", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("accessibility_interactive_ui_timeout_ms", SecureKeyAction.ZERO_WHEN_ACTIVE)
+            put("accessibility_non_interactive_ui_timeout_ms", SecureKeyAction.ZERO_WHEN_ACTIVE)
+        }
     }
 }

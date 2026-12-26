@@ -22,6 +22,7 @@ package app.hide.accessibility.hook
 
 import android.os.Binder
 import android.os.Process
+import android.os.SystemClock
 import app.hide.accessibility.data.ConfigStore
 import app.hide.accessibility.utils.PackageNames
 import java.util.concurrent.atomic.AtomicLong
@@ -29,16 +30,30 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * 「这次 Binder 调用的发起方，是否在被隐藏列表里」的唯一判定点。
  *
- * ## 自身调用快速短路（[MY_PID]）
- *  - 当 `Binder.getCallingPid() == Process.myPid()` 时，说明这次调用来自 `system_server` 进程内部
- *    （例如 `AccessibilityManagerService` 自己在后台线程读 `Settings.Secure`，或已执行 `clearCallingIdentity`）。
- *  - **绝对不能**对 `system_server` 自己返回伪造结果：否则一旦用户在“系统应用”里误勾了与 `android.uid.system`（UID 1000）
- *    共享 UID 的系统包（如 `com.android.settings`），`system_server` 自己读配置时也会被拦，导致全系统的无障碍服务彻底瘫痪。
- *  - 同时，这层短路以 O(1) 零开销跳过了 `system_server` 自身的海量内部设置读取。
+ * ## 性能优化设计
+ *  1. **自身调用快速短路（[MY_PID]）**：O(1) 放行 `system_server` 内部自身调用，绝不欺骗系统自身。
+ *  2. **空规则快速短路**：当用户未勾选任何应用且未处于自检窗口时，不查 UID、不查包名，首行直接放行。
+ *  3. **256 槽直接映射无锁 UID 决策表（[uidTable]）**：
+ *     在 `ConcurrentHashMap<Int, ...>` 中查询 `uid >= 10000` 每次都会触发 `Integer.valueOf(uid)` 堆内存装箱与哈希链表查找；
+ *     这里采用黄金分割乘法散列的固定 256 槽不可变引用数组，按 `(uid, configGeneration, expiresAt)` 直接命中，
+ *     **重复请求全程 0 字节分配、0 装箱、0 锁竞争**，且隐藏名单变更时通过 `ConfigStore.generation` O(1) 瞬时全局失效。
  */
 object CallerGuard {
 
     private val MY_PID: Int = Process.myPid()
+
+    private const val UID_TABLE_MASK = 255
+    private const val UID_SLOT_TTL_MS = 3_000L
+
+    private class UidDecision(
+        val uid: Int,
+        val configGen: Int,
+        val expiresAt: Long,
+        val firstCaller: String?,
+        val blockedPkg: String?,
+    )
+
+    private val uidTable = arrayOfNulls<UidDecision>(UID_TABLE_MASK + 1)
 
     /** 累计外部查询决策计数，用于诊断 */
     val queries = AtomicLong()
@@ -68,23 +83,60 @@ object CallerGuard {
     fun blockedCallerOrNull(): String? {
         if (isSelfProcessCall()) return null
         queries.incrementAndGet()
+        if (!ConfigStore.hasAnyActiveRule()) return null
+
         val uid = try {
             Binder.getCallingUid()
         } catch (_: Throwable) {
             return null
         }
         if (uid <= 0) return null
+
+        val gen = ConfigStore.generation
+        val now = SystemClock.elapsedRealtime()
+        val slotIdx = ((uid * -1640531527) ushr 24) and UID_TABLE_MASK
+        val cached = uidTable[slotIdx]
+        // 若处于自检窗口，实时校验 ConfigStore.isSelfCheckWindowActive() 以免 4 秒自检过期后仍沿用槽缓存
+        if (cached != null &&
+            cached.uid == uid &&
+            cached.configGen == gen &&
+            now < cached.expiresAt &&
+            !ConfigStore.isSelfCheckWindowActive()
+        ) {
+            cached.firstCaller?.let { lastCaller = it }
+            val matched = cached.blockedPkg
+            if (matched != null) {
+                hits.incrementAndGet()
+                lastHit = matched
+            }
+            return matched
+        }
+
         val packages = PackageNames.packagesForUid(uid)
         if (packages.isEmpty()) return null
-        lastCaller = packages[0]
+        val first = packages[0]
+        lastCaller = first
+        var matchedPkg: String? = null
         for (pkg in packages) {
             if (ConfigStore.isBlocked(pkg)) {
-                hits.incrementAndGet()
-                lastHit = pkg
-                return pkg
+                matchedPkg = pkg
+                break
             }
         }
-        return null
+        if (!ConfigStore.isSelfCheckWindowActive()) {
+            uidTable[slotIdx] = UidDecision(
+                uid = uid,
+                configGen = gen,
+                expiresAt = now + UID_SLOT_TTL_MS,
+                firstCaller = first,
+                blockedPkg = matchedPkg,
+            )
+        }
+        if (matchedPkg != null) {
+            hits.incrementAndGet()
+            lastHit = matchedPkg
+        }
+        return matchedPkg
     }
 
     /** 诊断读数 */

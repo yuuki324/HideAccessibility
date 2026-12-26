@@ -41,10 +41,15 @@ accessibility features and any app you did not select are unaffected.
 - **Only external callers see a false state.** Decisions use the full `Binder.getCallingUid()`
   (supporting multi-user, Work Profile, dual apps / app cloners and Private Space) while
   short-circuiting `system_server`'s own internal calls.
-- **Non-destructive dual-channel self-check & conflict diagnostics.** Opening the main screen
-  activates a short auto-expiring self-check window (never modifying your hidden app list) to
-  verify both `AccessibilityManager` and `Settings.Secure`, and combines API 102 `runningTargets`
-  with a direct `SettingsProvider` fallback hook to pinpoint Zygisk hook conflicts (e.g. `HMA-OSS`).
+- **Non-destructive dual-channel self-check & layered diagnostics UI.** The home screen shows a
+  plain-language status verdict and three glanceable metrics, while the dedicated "Self-check &
+  diagnostics" sub-page translates each interception layer into a human-readable checklist (with
+  raw probe output collapsed by default and full `.txt` diagnostic report export) and pinpoints Zygisk
+  hook conflicts (e.g. `HMA-OSS`).
+- **Graded log levels (zero daily overhead).** Four live-synced log levels (`Off` / **`Errors only`
+  [default]** / `Basic info` / `Verbose debug`) take effect in `system_server` immediately without
+  a reboot. At the default level, hot paths incur zero string allocation, zero `logd` writes and
+  zero Xposed IPC logging overhead.
 - **API 102 hot reload & localised UI.** Supports hot reloading on compatible frameworks; UI in
   Simplified Chinese, Traditional Chinese and English, switchable in-app on Android 13+.
 

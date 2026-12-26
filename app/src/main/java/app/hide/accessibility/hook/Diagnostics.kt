@@ -25,40 +25,43 @@ import android.os.SystemClock
 import app.hide.accessibility.BuildConfig
 import app.hide.accessibility.Const
 import app.hide.accessibility.data.ConfigStore
+import app.hide.accessibility.data.LogLevel
 import app.hide.accessibility.utils.PackageNames
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * system_server 侧的诊断日志，同时写入 logcat 与框架日志（`ModuleLog`）。
+ * system_server 侧的诊断日志，按 [ModuleLog.level] 分级输出。
+ *
+ * 日常默认等级（[LogLevel.ERROR]）下 [reportHit] 首行即短路返回，零时间查询、零字符串拼接、零 I/O。
  */
 object Diagnostics {
 
     private const val TAG = "${Const.TAG}.Diagnostics"
     private const val HIT_LOG_COOLDOWN_MS = 5_000L
 
-    /** 记录模块已加载进 system_server 以及 hook 安装结果 */
     fun reportInstalled(hookResult: String, configNote: String, origin: String = "boot") {
-        ModuleLog.i(
-            TAG,
-            "system_server loaded ($origin): pid=${Process.myPid()} version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})",
-        )
-        ModuleLog.i(TAG, "hooks: $hookResult")
-        ModuleLog.i(TAG, "config: $configNote")
-        // 早期启动阶段仅做预探测（PMS 尚未就绪时标记为 deferred，不误报失败）
         PackageNames.warmUp()
-        ModuleLog.i(TAG, "blockedCount=${ConfigStore.blockedCount()}")
-        ModuleLog.i(TAG, PackageNames.debugSnapshot())
+        ModuleLog.i(TAG) {
+            "system_server loaded ($origin): pid=${Process.myPid()} version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})"
+        }
+        ModuleLog.i(TAG) { "hooks: $hookResult" }
+        ModuleLog.i(TAG) { "config: $configNote" }
+        ModuleLog.i(TAG) { "blockedCount=${ConfigStore.blockedCount()} logLevel=${ModuleLog.level.name}" }
+        ModuleLog.i(TAG) { PackageNames.debugSnapshot() }
     }
 
     private val lastTouchElapsed = AtomicLong(0L)
 
-    /** 命中时按冷却窗口限流记日志，既能证明判定链走通，又不在高频查询下刷屏 */
+    /** 仅在 [LogLevel.DEBUG] 下按冷却窗口记录命中日志，日常使用完全零开销 */
     fun reportHit(pkg: String, hook: String) {
+        if (!ModuleLog.isEnabled(LogLevel.DEBUG)) return
         val now = SystemClock.elapsedRealtime()
         val prev = lastTouchElapsed.get()
         if (prev != 0L && now - prev < HIT_LOG_COOLDOWN_MS) return
         if (lastTouchElapsed.compareAndSet(prev, now)) {
-            ModuleLog.i(TAG, "$hook masked for $pkg (queries=${CallerGuard.queries.get()} hits=${CallerGuard.hits.get()})")
+            ModuleLog.d(TAG) {
+                "$hook masked for $pkg (queries=${CallerGuard.queries.get()} hits=${CallerGuard.hits.get()})"
+            }
         }
     }
 }

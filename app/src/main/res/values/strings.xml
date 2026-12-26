@@ -1,69 +1,165 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Fallback locale. Keep this file English-only: Chinese lives in values-zh-rCN. -->
+<!-- Fallback locale (English). -->
 <resources>
     <string name="app_name">HideAccessibility</string>
-    <string name="app_description">Makes selected apps believe accessibility is off (libxposed API 102)</string>
-    <!-- Attribution: a libxposed API 102 port of Nitsuya/DoNotTryAccessibility (GPL-3.0).
-         Upstream copyright stays with its author. -->
-    <string name="about_attribution">A libxposed API 102 port of the upstream GPL-3.0 project Nitsuya/DoNotTryAccessibility (https://github.com/Nitsuya/DoNotTryAccessibility). Upstream copyright belongs to the original author.</string>
+    <string name="app_description">Makes selected apps believe accessibility services are turned off</string>
+    <string name="home_subtitle">Hide device accessibility status on a per-app basis</string>
+    <string name="about_attribution">This app is a libxposed API 102 port of the upstream GPL-3.0 project Nitsuya/DoNotTryAccessibility (https://github.com/Nitsuya/DoNotTryAccessibility). Upstream copyright belongs to the original author; distributed under GPL-3.0-or-later.</string>
+
+    <!-- Status badges & human-friendly home titles -->
+    <string name="badge_checking">Checking…</string>
+    <string name="badge_healthy">Running normally</string>
+    <string name="badge_attention">Action needed</string>
+    <string name="badge_inactive">Inactive</string>
+    <string name="badge_ready">Ready</string>
 
     <string name="status_checking">Checking module status…</string>
-    <string name="status_activated">Module is active</string>
-    <string name="status_not_activated">Module not activated — enable it in LSPosed, tick its recommended scope, then reboot</string>
-    <string name="status_scope_missing">Module is active, but the recommended scope is not ticked (its label differs between LSPosed builds; usually shown as “System”)</string>
-    <string name="status_self_check_failed">Framework connected, but the self-check failed — the hook may not be in effect. Check that the scope is ticked and that the device was rebooted after enabling the module.</string>
-    <string name="status_server_unreachable">Module is active, but system_server did not answer — it probably has not loaded the module. If it was installed or updated after the last boot, reboot and check again.</string>
-    <string name="status_hook_intercepted">Module is loaded in system_server, but the Settings probe did not answer — another Zygisk/ART hook module (such as HMA-OSS) or ROM modification may be overriding the hook entry points.</string>
-    <string name="status_partial_conflict">Settings.Secure hiding is active, but AccessibilityManager hooks appear overridden by another Zygisk/ART module (such as HMA-OSS). Disable conflicting hooks or use HMA-OSS’s built-in accessibility preset.</string>
-    <string name="status_hook_failed">Module is active and system_server answered, but one or more hooks failed to install. Copy the diagnostics below and report them.</string>
-    <string name="status_framework">Framework: %1$s %2$s (API %3$d)</string>
-    <string name="status_system">System: %1$s</string>
-    <string name="status_module">Module version: %1$s</string>
-    <string name="label_server_state">system_server: %1$s</string>
-    <string name="server_loaded">loaded (pid %1$d)</string>
-    <string name="server_injected_no_probe">injected (pid %1$d), but probe intercepted/unanswered</string>
-    <string name="server_not_loaded">NOT loaded — the hook did not answer</string>
-    <string name="warning_need_reboot">⚠ This module was installed or updated after the last boot, so the running system has not loaded it yet. Reboot the device for it to take effect.</string>
-    <string name="warning_need_reboot_loaded">⚠ This module was installed or updated after the last boot. system_server is still running the pre-update instance, so its hidden list and self-check readings can disagree with this UI. Reboot to bring them back in sync.</string>
+    <string name="status_activated">Protection is active</string>
+    <string name="status_not_activated">Module is not activated</string>
+    <string name="status_scope_missing">System scope is not enabled</string>
+    <string name="status_config_error">Configuration channel error</string>
+    <string name="status_server_unreachable">Reboot required to load into system</string>
+    <string name="status_hook_intercepted">System hooks overridden by another module</string>
+    <string name="status_partial_conflict">Partial conflict with another module</string>
+    <string name="status_hook_failed">Some system hooks failed to install</string>
+    <string name="status_self_check_failed">Self-check did not pass</string>
 
+    <!-- Plain-language home summaries -->
+    <string name="summary_checking">Connecting to the Xposed framework and checking system hooks…</string>
+    <string name="summary_activated_with_apps">Working properly. The %1$d selected app(s) will see accessibility as turned off while your services keep working normally.</string>
+    <string name="summary_activated_empty">All hooks are ready. No apps are selected yet — tap “Manage hidden apps” below to choose apps.</string>
+    <string name="summary_not_activated">Enable this module in LSPosed Manager, make sure the recommended “System” scope is checked, and reboot your phone.</string>
+    <string name="summary_scope_missing">Module is enabled, but “System Framework” (system) is missing from its scope in LSPosed Manager. Tap this card to request it or tick it manually, then reboot.</string>
+    <string name="summary_scope_requesting">“System Framework” scope is missing. An authorization request was sent automatically — please tap “Approve” in the framework notification (or tap this card to request again), then reboot.</string>
+    <string name="summary_config_error">Connected to framework, but RemotePreferences failed to initialize. Changes cannot sync to system_server — try rebooting your phone.</string>
+    <string name="summary_server_unreachable">LSPosed is connected, but the system service has not loaded the module yet. Please reboot your phone.</string>
+    <string name="summary_hook_intercepted">The module is loaded in system_server, but another low-level Zygisk module (such as HMA-OSS) appears to have overwritten the same hook points.</string>
+    <string name="summary_partial_conflict">Settings hiding works, but AccessibilityManager hooks appear overridden by another Zygisk module (such as HMA-OSS). Disable conflicting hooks or use HMA-OSS’s built-in accessibility preset.</string>
+    <string name="summary_hook_failed">One or more system hooks could not be installed on this ROM. Open “Self-check &amp; diagnostics” to export a report.</string>
+    <string name="summary_self_check_failed">Framework is connected, but the live self-check could not confirm hiding. Open “Self-check &amp; diagnostics” for details.</string>
+
+    <string name="warning_need_reboot">⚠ System service has not loaded this module yet. Reboot your phone once so hiding protection can take effect.</string>
+    <string name="warning_need_reboot_loaded">⚠ Module was updated after boot. The system is still running the previous code — reboot your phone to finish updating.</string>
+
+    <string name="scope_request_posted_toast">System scope requested — please tap “Approve” in the notification shade</string>
+    <string name="scope_approved_dialog_title">System scope granted</string>
+    <string name="scope_approved_dialog_message">“System Framework” scope has been enabled.\n\nBecause system_server only loads modules during boot, please reboot your phone now for hiding protection to take effect.</string>
+    <string name="scope_manual_dialog_title">Manual scope setup required</string>
+    <string name="scope_manual_dialog_message">This LSPosed version or fork could not auto-grant the system framework scope (%1$s).\n\nPlease open LSPosed Manager, tick “System Framework (system)” in this module’s scope, and reboot your phone.</string>
+    <string name="scope_denied_toast">Scope request was not approved. Tap the status card to request again.</string>
+
+    <string name="reboot_dialog_title">Reboot required</string>
+    <string name="reboot_dialog_first_load">This module is enabled with system scope, but system_server only loads modules at device boot.\n\nHiding protection is NOT active yet — please reboot your phone once.</string>
+    <string name="reboot_dialog_code_updated">The module APK was installed or updated after boot, so system_server is still running the previous code.\n\nPlease reboot your phone for the update to take full effect.</string>
+
+    <!-- Home 3-tile metrics -->
+    <string name="metric_hidden_apps">Hidden apps</string>
+    <string name="metric_masked_calls">Masked queries</string>
+    <string name="metric_self_check">Self-check</string>
+    <string name="metric_val_passed">Passed</string>
+    <string name="metric_val_standby">Standby</string>
+    <string name="metric_val_issue">Issue</string>
+
+    <!-- Home sections & rows -->
+    <string name="section_core_features">Core features</string>
     <string name="button_manage_apps">Manage hidden apps</string>
-    <string name="switch_hide_icon">Hide launcher icon</string>
-    <string name="link_project">Project page</string>
+    <string name="desc_manage_apps">Choose which apps should not detect enabled accessibility services</string>
+    <string name="badge_apps_count">%1$d selected</string>
 
-    <string name="group_self_check">Current device state (self-check)</string>
-    <string name="label_accessibility_state">AccessibilityManager — the API apps query</string>
-    <string name="label_settings_secure">Settings.Secure — the setting apps read</string>
-    <string name="label_system_server_side">system_server side — what actually enforces the hiding (self-check probe)</string>
-    <string name="probe_no_answer">No answer from system_server.\n\nThis means the module\'s Settings hook is not running there: either the module was not loaded (installing or updating the APK requires a reboot), or the hook failed to install.\n\nTap “Copy diagnostics” below and send the text to the developer.</string>
-    <string name="probe_injected_but_no_answer">Framework reports the module IS injected into system_server (pid %1$d, state %2$s), yet the Settings probe received no answer.\n\nThis usually means another Zygisk/ART hooking module (such as HMA-OSS) overwrote the same framework methods after boot, or the ROM customized SettingsProvider.\n\nTap “Copy diagnostics” below to share details.</string>
-    <string name="probe_hook_add_client">addClient: %1$s — an app registering an accessibility client is told “accessibility is off”</string>
-    <string name="probe_hook_service_list">getEnabledAccessibilityServiceList: %1$s — an app asking which services are enabled gets an empty list</string>
-    <string name="probe_hook_transport">Transport.call/query: %1$s — rewrites Settings.Secure call and cursor queries</string>
-    <string name="probe_hook_settings_provider">SettingsProvider.call/query: %1$s — direct fallback layer inside SettingsProvider</string>
-    <string name="probe_transport_overridden">⚠ Note: Transport hook was bypassed (probe answered by SettingsProvider fallback). Another Zygisk module (e.g. HMA-OSS) may be overriding framework hooks.</string>
-    <string name="hook_status_ok">installed</string>
-    <string name="hook_status_missing">method not found</string>
-    <string name="hook_status_failed">install failed</string>
-    <string name="hook_status_class_missing">class not found</string>
-    <string name="hook_status_unknown">pending</string>
-    <string name="probe_pid">pid: %1$d — system_server process id</string>
-    <string name="probe_blocked">effective hidden list: %1$d package(s) — what system_server actually enforces, not the ticks in this UI</string>
-    <string name="probe_counters">queries/hits: %1$d / %2$d — the hooks ran %1$d times and %2$d calls were judged as “should be hidden”</string>
-    <string name="probe_resolver">caller resolution: %1$s — how a calling UID is mapped to a package</string>
-    <string name="probe_list_compare">hidden list: UI has %1$d / system_server enforces %2$d</string>
-    <string name="probe_list_out_of_sync">OUT OF SYNC — the config has not reached system_server; reboot after installing or updating</string>
-    <string name="probe_line_raw">raw answer:</string>
-    <string name="button_copy_diagnostics">Copy diagnostics</string>
-    <string name="diag_copied">Diagnostics copied to clipboard</string>
-    <string name="diag_copy_failed">Could not copy: %1$s</string>
+    <string name="title_diagnostics_entry">Self-check &amp; diagnostics</string>
+    <string name="desc_diagnostics_entry">Inspect each interception layer in plain language or export a report</string>
+    <string name="badge_diag_ok">All good</string>
+    <string name="badge_diag_warn">Check details</string>
+
+    <string name="section_preferences">Preferences</string>
+    <string name="label_log_level">Log level</string>
+    <string name="desc_log_level">Use “Errors only” in daily use for zero logging overhead</string>
+    <string name="log_level_off">Off</string>
+    <string name="log_level_error">Errors only (Recommended)</string>
+    <string name="log_level_info">Basic info</string>
+    <string name="log_level_debug">Verbose debug (Troubleshooting)</string>
+    <string name="log_level_short_off">Off</string>
+    <string name="log_level_short_error">Errors only</string>
+    <string name="log_level_short_info">Basic info</string>
+    <string name="log_level_short_debug">Debug</string>
+    <string name="log_level_updated_toast">Log level updated: %1$s</string>
+
+    <string name="switch_hide_icon">Hide launcher icon</string>
+    <string name="desc_hide_icon">Remove icon from home screen; still accessible via LSPosed Manager</string>
 
     <string name="label_language">Language</string>
+    <string name="desc_language">Switch the display language of this app</string>
     <string name="language_follow_system">Follow system</string>
-    <string name="language_unsupported">In-app language switching needs Android 13 or newer</string>
+    <string name="language_unsupported">In-app language switching requires Android 13 or newer</string>
 
-    <string name="title_apps">Select apps</string>
-    <string name="action_back">Back</string>
-    <string name="action_search">Search</string>
+    <string name="section_more">More</string>
+    <string name="title_about_entry">About &amp; environment</string>
+    <string name="desc_about_entry">Version info, framework status, GitHub links &amp; open-source license</string>
+
+    <!-- Diagnostics screen -->
+    <string name="action_recheck">Re-check</string>
+    <string name="diag_verdict_ok_title">All hiding channels verified</string>
+    <string name="diag_verdict_ok_desc">Simulated queries through both AccessibilityManager and Settings.Secure confirmed that blocked apps see accessibility as turned off.</string>
+    <string name="diag_verdict_standby_title">Hooks installed (accessibility is currently off)</string>
+    <string name="diag_verdict_standby_desc">All system hooks are in place. Because no accessibility service is currently enabled on your phone, live before/after comparison is on standby and will protect automatically once you enable a service.</string>
+    <string name="diag_verdict_warn_title">One or more checks need attention</string>
+    <string name="diag_verdict_warn_desc">Review the checklist items marked below to see which layer is blocked or requires a reboot.</string>
+
+    <string name="diag_section_checks">Checklist by layer</string>
+    <string name="diag_state_ok">OK</string>
+    <string name="diag_state_warn">Warning</string>
+    <string name="diag_state_error">Not ready</string>
+
+    <string name="diag_check1_title">1. System process injection</string>
+    <string name="diag_check1_ok">Loaded inside system_server (PID %1$d).</string>
+    <string name="diag_check1_injected_no_probe">Injected by framework (PID %1$d), but probe response was intercepted by another module.</string>
+    <string name="diag_check1_fail">Not loaded into system_server yet. Enable the module in LSPosed and reboot.</string>
+
+    <string name="diag_check2_title">2. App API interception (AccessibilityManager)</string>
+    <string name="diag_check2_ok">Installed. Blocked apps calling isEnabled() or querying active service lists receive “off / empty list”.</string>
+    <string name="diag_check2_conflict">Hook installed at boot, but live check shows it was overridden (likely by HMA-OSS).</string>
+    <string name="diag_check2_fail">Hook not active (%1$s).</string>
+
+    <string name="diag_check3_title">3. System settings interception (Settings.Secure)</string>
+    <string name="diag_check3_ok">Dual-layer protection active (Transport + SettingsProvider), covering direct reads and database queries.</string>
+    <string name="diag_check3_fallback">Transport layer was overridden by another module, but SettingsProvider fallback layer is actively protecting Settings.Secure.</string>
+    <string name="diag_check3_fail">Settings interception is not active (%1$s).</string>
+
+    <string name="diag_check4_title">4. App identity &amp; config sync</string>
+    <string name="diag_check4_ok">Synced (%1$d hidden apps). Checked %2$d queries and masked %3$d calls so far.</string>
+    <string name="diag_check4_out_of_sync">Out of sync: UI has %1$d app(s) while system_server enforces %2$d. Reboot if you just updated the module.</string>
+    <string name="diag_check4_fail">Waiting for system_server connection.</string>
+
+    <string name="diag_section_live">Current readings seen by this app</string>
+    <string name="diag_live_am">AccessibilityManager API</string>
+    <string name="diag_live_secure">Settings.Secure table</string>
+    <string name="diag_live_touch">Touch exploration</string>
+    <string name="diag_val_off">Off (Not detected)</string>
+    <string name="diag_val_on_count">On (%1$d active)</string>
+    <string name="diag_val_on">On</string>
+    <string name="diag_live_tip">Note: Shows real device state by default. If you also tick HideAccessibility itself in the hidden list, these rows will show “Off” to demonstrate the masked view.</string>
+
+    <string name="diag_expand_raw">Show raw technical details (for bug reports) ▾</string>
+    <string name="diag_collapse_raw">Hide raw technical details ▴</string>
+    <string name="button_export_diagnostics">Export full diagnostic report</string>
+    <string name="diag_export_dialog_title">Diagnostic report exported</string>
+    <string name="diag_export_dialog_message">The diagnostic report file has been saved.\n\nWhen reporting a bug or submitting an Issue, please attach BOTH:\n1. This exported diagnostic report (.txt);\n2. The log archive exported from LSPosed Manager.\n\nTip: If the issue can be reproduced, temporarily set “Log level” on the home screen to “Verbose debug”, reproduce it once, and then export LSPosed logs.</string>
+    <string name="diag_export_failed">Export failed: %1$s</string>
+
+    <!-- About screen -->
+    <string name="about_section_env">Runtime environment</string>
+    <string name="about_env_framework">Xposed framework</string>
+    <string name="about_env_android">Android version</string>
+    <string name="about_env_build">System build</string>
+    <string name="about_env_channel">Config channel</string>
+    <string name="about_env_not_connected">Not connected</string>
+    <string name="about_section_links">Open source &amp; license</string>
+    <string name="link_project">Project repository (GitHub)</string>
+    <string name="about_upstream_project">Upstream project (DoNotTryAccessibility)</string>
+
+    <!-- Apps screen -->
+    <string name="title_apps">Manage hidden apps</string>
+    <string name="action_back">‹ Back</string>
     <string name="action_filter">Filter</string>
     <string name="action_refresh">Refresh</string>
     <string name="action_export">Export</string>
@@ -71,19 +167,19 @@
     <string name="filter_all">All</string>
     <string name="filter_user">User apps</string>
     <string name="filter_system">System apps</string>
-    <string name="filter_clear">Clear</string>
+    <string name="filter_button_fmt">%1$s ▾</string>
     <string name="hint_search">Search by app name or package</string>
-    <string name="loading">Loading…</string>
+    <string name="loading">Loading apps…</string>
     <string name="no_data">No matching apps</string>
-    <string name="count_result">%1$d apps</string>
-    <string name="hint_selected_first">Selected apps are listed first</string>
-    <string name="export_success">Exported</string>
+    <string name="apps_permission_hint">Could not read installed apps. On Xiaomi HyperOS / MIUI / ColorOS / OriginOS, please grant “Get installed apps” permission to HideAccessibility in system App Info, then tap Refresh.</string>
+    <string name="count_result">%1$d apps shown · %2$d hidden (selected listed first)</string>
+    <string name="export_success">Configuration exported</string>
     <string name="export_failed">Export failed</string>
-    <string name="import_success">Imported</string>
+    <string name="import_success">Configuration imported</string>
     <string name="import_failed">Import failed</string>
-    <string name="blocked_not_delivered">Config channel not ready — the change did NOT take effect (activate the module in LSPosed, then retry)</string>
+    <string name="blocked_not_delivered">Config channel not ready — change did NOT take effect (activate module in LSPosed first)</string>
     <string name="blocked_toast">Hidden: %1$s</string>
-    <string name="unblocked_toast">No longer hidden: %1$s</string>
-    <string name="confirm">OK</string>
+    <string name="unblocked_toast">Unblocked: %1$s</string>
     <string name="cancel">Cancel</string>
+    <string name="ok_got_it">Got it</string>
 </resources>

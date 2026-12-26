@@ -59,6 +59,7 @@ class AppsActivity : BaseActivity() {
     private lateinit var progress: ProgressBar
     private lateinit var empty: TextView
     private lateinit var countText: TextView
+    private lateinit var filterButton: TextView
 
     private val executor = Executors.newSingleThreadExecutor()
     private val queryGeneration = AtomicInteger(0)
@@ -84,7 +85,9 @@ class AppsActivity : BaseActivity() {
 
         findViewById<TextView>(R.id.button_back).setOnClickListener { finish() }
         findViewById<TextView>(R.id.button_refresh).setOnClickListener { reload(rescanPackages = true) }
-        findViewById<TextView>(R.id.button_filter).setOnClickListener { showFilterDialog() }
+        filterButton = findViewById(R.id.button_filter)
+        filterButton.setOnClickListener { showFilterDialog() }
+        updateFilterButtonLabel()
         findViewById<TextView>(R.id.button_export).setOnClickListener { exportConfig() }
         findViewById<TextView>(R.id.button_import).setOnClickListener { importConfig() }
 
@@ -151,6 +154,7 @@ class AppsActivity : BaseActivity() {
             val latestGen = queryGeneration.get()
             if (gen < latestGen && existingCache != null) return@execute
 
+            val totalInstalledCount = installed.size
             val blockedSnapshot = ConfigStore.read(applicationContext)
             val rows = runCatching {
                 AppCatalog.buildRows(installed, blockedSnapshot, currentFilter, currentKeyword)
@@ -161,9 +165,19 @@ class AppsActivity : BaseActivity() {
                 if (gen < queryGeneration.get() && existingCache != null) return@runOnUiThread
                 adapter.submit(rows)
                 progress.visibility = View.GONE
-                empty.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+                if (rows.isEmpty()) {
+                    val likelyPermissionDenied = totalInstalledCount <= 3 &&
+                        currentKeyword.isBlank() &&
+                        currentFilter != AppCatalog.Filter.SYSTEM
+                    empty.text = getString(
+                        if (likelyPermissionDenied) R.string.apps_permission_hint else R.string.no_data,
+                    )
+                    empty.visibility = View.VISIBLE
+                } else {
+                    empty.visibility = View.GONE
+                }
                 listView.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
-                countText.text = getString(R.string.count_result, rows.size)
+                countText.text = getString(R.string.count_result, rows.size, blockedSnapshot.size)
             }
         }
     }
@@ -220,11 +234,21 @@ class AppsActivity : BaseActivity() {
                     2 -> AppCatalog.Filter.SYSTEM
                     else -> AppCatalog.Filter.ALL
                 }
+                updateFilterButtonLabel()
                 dialog.dismiss()
                 reload(rescanPackages = false)
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
+    }
+
+    private fun updateFilterButtonLabel() {
+        val name = when (filter) {
+            AppCatalog.Filter.ALL -> getString(R.string.filter_all)
+            AppCatalog.Filter.USER -> getString(R.string.filter_user)
+            AppCatalog.Filter.SYSTEM -> getString(R.string.filter_system)
+        }
+        filterButton.text = getString(R.string.filter_button_fmt, name)
     }
 
     // ------------------------------------------------------------------ 导入导出

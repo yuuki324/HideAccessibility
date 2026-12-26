@@ -99,11 +99,21 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // 开启 R8 全量代码优化、混淆与无用资源压缩：
+            // 1. 剔除未使用的 kotlin-stdlib 与元数据，大幅降低 APK 体积及 LSPosed SharedMemory 常驻内存占用；
+            // 2. 执行方法内联、常量传播与去虚化，降低 system_server 热路径开销；
+            // 3. 混淆内部钩子类名并通过 -adaptresourcefilecontents 同步改写 java_init.list，收敛静态特征。
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             // Signed only when the keystore above is configured.
             signingConfig = signingConfigs.findByName("release")
         }
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
     }
 
     compileOptions {
@@ -115,10 +125,15 @@ android {
         buildConfig = true
     }
 
-    // Keep resource shrinking off: the module ships a handful of tiny resources and
-    // this project is not distributed through a store pipeline.
     packaging {
-        resources.excludes += setOf("META-INF/*.kotlin_module")
+        resources.excludes += setOf(
+            "META-INF/*.kotlin_module",
+            "META-INF/*.version",
+            "META-INF/version-control-info.textproto",
+            "kotlin/**",
+            "kotlin-tooling-metadata.json",
+            "DebugProbesKt.bin",
+        )
     }
 }
 

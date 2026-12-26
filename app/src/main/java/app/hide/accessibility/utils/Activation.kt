@@ -32,6 +32,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityManager
 import app.hide.accessibility.Const
 import app.hide.accessibility.data.ConfigStore
+import app.hide.accessibility.data.LogLevel
 import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
@@ -125,10 +126,134 @@ object Activation {
             return if (now - firstObserveAt < UNKNOWN_TIMEOUT_MS) State.UNKNOWN else State.INACTIVE
         }
 
-    /** 作用域是否包含系统框架（`system` 或 `android`） */
-    fun hasSystemScope(service: XposedService): Boolean = runCatching {
-        service.scope.any { it == "system" || it == "android" }
-    }.getOrDefault(false)
+    /**
+     * 判断当前连接的是否为 LSPosed / Vector 家族框架（含官方 LSPosed、JingMatrix 分支、LSPosed 2.x / Vector）。
+     *
+     * 在该家族的所有现代分支中，`ModuleDatabase` 里代表 `system_server`（「系统框架」）的作用域标识符均为 `"system"`，
+     * 而 `"android"` 仅对应 `framework-res.apk`（不会注入 `system_server`）；
+     * 其他部分实现 `libxposed` 规范的框架则可能使用 `"android"` 指代 `system_server`。
+     */
+    fun isLsposedFamily(service: XposedService): Boolean {
+        val name = runCatching { service.frameworkName }.getOrDefault("")
+        return name.contains("LSPosed", ignoreCase = true) ||
+            name.contains("Vector", ignoreCase = true)
+    }
+
+    /**
+     * 校验当前框架作用域是否已覆盖 `system_server`。
+     *
+     * - 若 [serverAlreadyLoaded] 为 `true`（探针已应答或 `runningTargets` 已命中 `system_server`），
+     *   说明当前框架上的作用域已实测生效，直接判定通过，兼容任何分支自定义命名。
+     * - 否则：在 LSPosed / Vector 家族上严格校验 `"system"`（防止只勾了 `"android"` 导致误判为已就绪但 `system_server` 永不注入）；
+     *   在其他框架上同时认可 `"system"` 或 `"android"`。
+     */
+    fun hasSystemScope(
+        service: XposedService,
+        serverAlreadyLoaded: Boolean = false,
+    ): Boolean = runCatching {
+        if (serverAlreadyLoaded) return true
+        val scopes = service.scope
+        if (isLsposedFamily(service)) {
+            scopes.contains("system")
+        } else {
+            scopes.any { it == "system" || it == "android" }
+        }
+    }.getOrDefault(serverAlreadyLoaded)
+
+    enum class ScopeRequestOutcome {
+        /** 已经具备所需系统作用域 */
+        ALREADY_GRANTED,
+        /** 用户在框架通知/弹窗中批准了作用域申请（需重启手机使 system_server 注入生效） */
+        APPROVED,
+        /** 当前框架版本/分支不支持自动申请系统框架作用域（例如早期 LSPosed 分支对 `"system"` 报 Package not found 或被用户禁止询问），需手动在管理器勾选 */
+        NEEDS_MANUAL_IN_MANAGER,
+        /** 用户拒绝或划掉了申请通知 */
+        DENIED_OR_DISMISSED,
+    }
+
+    /**
+     * 针对不同版本与分支的 LSPosed / libxposed 框架，自动申请 `system_server` 所需作用域。
+     *
+     * - 优先申请 `"system"`（适配 LSPosed 2.2+ / Vector / JingMatrix 等分支）；
+     * - 若非 LSPosed 家族框架返回 `"not found"` / `"invalid"`（该实现以 `"android"` 表示系统框架），自动回退申请 `"android"`；
+     * - 若旧版 LSPosed 分支因守护进程历史限制无法通过通知批准 `"system"`，回调 [ScopeRequestOutcome.NEEDS_MANUAL_IN_MANAGER] 由界面弹窗引导手动勾选。
+     */
+    fun requestSystemScope(
+        service: XposedService,
+        onPromptPosted: (() -> Unit)? = null,
+        onResult: (ScopeRequestOutcome, String?) -> Unit,
+    ) {
+        if (hasSystemScope(service)) {
+            onResult(ScopeRequestOutcome.ALREADY_GRANTED, null)
+            return
+        }
+        val lsposedFamily = isLsposedFamily(service)
+        val currentScopes = runCatching { service.scope.toSet() }.getOrDefault(emptySet())
+
+        runCatching {
+            service.requestScope(
+                listOf("system"),
+                object : XposedService.OnScopeEventListener {
+                    override fun onScopeRequestApproved(approved: List<String>) {
+                        if (approved.contains("system") || hasSystemScope(service)) {
+                            onResult(ScopeRequestOutcome.APPROVED, null)
+                        } else {
+                            onResult(ScopeRequestOutcome.NEEDS_MANUAL_IN_MANAGER, "empty approval")
+                        }
+                    }
+
+                    override fun onScopeRequestFailed(message: String) {
+                        val msg = message.trim()
+                        val pkgNotFound = msg.contains("not found", ignoreCase = true) ||
+                            msg.contains("invalid", ignoreCase = true)
+                        if (pkgNotFound && !lsposedFamily && !currentScopes.contains("android")) {
+                            requestAndroidFallbackScope(service, onResult)
+                            return
+                        }
+                        val manualNeeded = pkgNotFound ||
+                            msg.contains("block", ignoreCase = true) ||
+                            msg.contains("static scope", ignoreCase = true) ||
+                            msg.contains("unsupported", ignoreCase = true)
+                        onResult(
+                            if (manualNeeded) ScopeRequestOutcome.NEEDS_MANUAL_IN_MANAGER
+                            else ScopeRequestOutcome.DENIED_OR_DISMISSED,
+                            msg.ifEmpty { null },
+                        )
+                    }
+                },
+            )
+            onPromptPosted?.invoke()
+        }.onFailure { err ->
+            Log.w(TAG, "requestScope(system) threw: ${err.message}")
+            onResult(ScopeRequestOutcome.NEEDS_MANUAL_IN_MANAGER, err.message)
+        }
+    }
+
+    private fun requestAndroidFallbackScope(
+        service: XposedService,
+        onResult: (ScopeRequestOutcome, String?) -> Unit,
+    ) {
+        runCatching {
+            service.requestScope(
+                listOf("android"),
+                object : XposedService.OnScopeEventListener {
+                    override fun onScopeRequestApproved(approved: List<String>) {
+                        if (approved.contains("android") || hasSystemScope(service)) {
+                            onResult(ScopeRequestOutcome.APPROVED, null)
+                        } else {
+                            onResult(ScopeRequestOutcome.NEEDS_MANUAL_IN_MANAGER, "empty approval")
+                        }
+                    }
+
+                    override fun onScopeRequestFailed(message: String) {
+                        onResult(ScopeRequestOutcome.NEEDS_MANUAL_IN_MANAGER, message.ifBlank { null })
+                    }
+                },
+            )
+        }.onFailure { err ->
+            onResult(ScopeRequestOutcome.NEEDS_MANUAL_IN_MANAGER, err.message)
+        }
+    }
 
     // ------------------------------------------------------------------ 框架侧 system_server 目标查询（API 102）
 
@@ -203,18 +328,24 @@ object Activation {
         }
     }
 
-    /** 模块 APK 是否在本次开机之后安装或更新过 */
-    fun installedAfterBoot(context: Context): Boolean = runCatching {
+    /** 读取当前模块 APK 最近一次安装或覆盖更新的墙钟时间戳（毫秒） */
+    fun apkLastUpdateTimeMs(context: Context): Long = runCatching {
         val pm = context.packageManager
-        val installedAt = if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33) {
             pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L)).lastUpdateTime
         } else {
             @Suppress("DEPRECATION")
             pm.getPackageInfo(context.packageName, 0).lastUpdateTime
         }
+    }.getOrDefault(0L)
+
+    /** 模块 APK 是否在本次开机之后安装或更新过 */
+    fun installedAfterBoot(context: Context): Boolean {
+        val installedAt = apkLastUpdateTimeMs(context)
+        if (installedAt <= 0L) return false
         val bootedAt = System.currentTimeMillis() - SystemClock.elapsedRealtime()
-        installedAt > bootedAt
-    }.getOrDefault(false)
+        return installedAt > bootedAt
+    }
 
     // ------------------------------------------------------------------ 进程内缓存刷新
 
@@ -294,9 +425,10 @@ object Activation {
         return am.isEnabled || list.isNotEmpty()
     }
 
-    /** 向 `system_server` 侧钩子发送一次探针查询（同时触发 `system_server` 立即重读最新配置） */
+    /** 向 `system_server` 侧钩子发送一次探针查询（兼容新版与升级重启前的旧版探针键） */
     fun probeSystemSide(context: Context): String? =
         callSettingsProvider(context, CALL_METHOD_GET_SECURE, Const.PROBE_KEY)?.getString(VALUE_KEY)
+            ?: callSettingsProvider(context, CALL_METHOD_GET_SECURE, LEGACY_PROBE_KEY)?.getString(VALUE_KEY)
 
     data class ProbeReport(
         val answered: Boolean,
@@ -306,11 +438,16 @@ object Activation {
         val probeVia: String?,
         /** `system_server` 内正在运行的模块 versionCode */
         val versionCode: Int?,
+        /** `system_server` 内正在运行的模块 versionName */
+        val versionName: String?,
+        /** `system_server` 内当前模块代码挂载完成的墙钟时间戳（毫秒） */
+        val loadedAtMs: Long?,
         val pid: Int?,
         val blockedCount: Int?,
         val blockedSelf: Boolean,
         val queries: Long?,
         val hits: Long?,
+        val logLevel: String?,
         val resolver: String?,
         val resolverError: String?,
     ) {
@@ -350,7 +487,23 @@ object Activation {
     fun probeReport(context: Context): ProbeReport {
         val raw = probeSystemSide(context)
         if (raw.isNullOrBlank()) {
-            return ProbeReport(false, raw, null, null, null, null, null, false, null, null, null, null)
+            return ProbeReport(
+                answered = false,
+                raw = raw,
+                hook = null,
+                probeVia = null,
+                versionCode = null,
+                versionName = null,
+                loadedAtMs = null,
+                pid = null,
+                blockedCount = null,
+                blockedSelf = false,
+                queries = null,
+                hits = null,
+                logLevel = null,
+                resolver = null,
+                resolverError = null,
+            )
         }
         val fields = raw.lineSequence()
             .mapNotNull { line ->
@@ -368,11 +521,14 @@ object Activation {
             hook = fields["hook"],
             probeVia = fields["probeVia"],
             versionCode = fields["versionCode"]?.toIntOrNull(),
+            versionName = fields["versionName"]?.takeIf { it.isNotBlank() },
+            loadedAtMs = fields["loadedAt"]?.toLongOrNull()?.takeIf { it > 0L },
             pid = fields["pid"]?.toIntOrNull(),
             blockedCount = count,
             blockedSelf = fields["blockedSelf"] == "1",
             queries = fields["queries"]?.toLongOrNull(),
             hits = fields["hits"]?.toLongOrNull(),
+            logLevel = fields["logLevel"],
             resolver = fields["resolver"],
             resolverError = fields["resolverError"],
         )
@@ -402,30 +558,31 @@ object Activation {
      */
     fun runSelfCheck(context: Context): SelfCheckVerdict = runCatching {
         val pkg = context.packageName
+        val verbose = ConfigStore.readLogLevel(context).code >= LogLevel.INFO.code
         val probe = probeReport(context)
-        Log.i(TAG, "self-check: probe answered=${probe.answered} via=${probe.probeVia ?: "-"}")
+        if (verbose) Log.i(TAG, "self-check: probe answered=${probe.answered} via=${probe.probeVia ?: "-"}")
 
         val secureBefore = accessibilityVisible(context)
         val amBefore = accessibilityManagerVisible(context)
         if (!secureBefore && !amBefore) {
-            Log.i(TAG, "self-check: accessibility reads as off on both channels; inconclusive")
+            if (verbose) Log.i(TAG, "self-check: accessibility reads as off on both channels; inconclusive")
             return SelfCheckVerdict.INCONCLUSIVE
         }
 
         val userList = ConfigStore.read(context)
         if (userList.contains(pkg)) {
             val verdict = classifyExposure(secureHidden = !secureBefore, amHidden = !amBefore)
-            Log.i(TAG, "self-check: $pkg already in hidden list, verdict=$verdict")
+            if (verbose) Log.i(TAG, "self-check: $pkg already in hidden list, verdict=$verdict")
             return verdict
         }
 
         if (!ConfigStore.hasChannel) {
-            Log.i(TAG, "self-check: framework channel unavailable")
+            if (verbose) Log.i(TAG, "self-check: framework channel unavailable")
             return SelfCheckVerdict.INCONCLUSIVE
         }
 
         if (!ConfigStore.beginSelfCheckWindow(SELF_CHECK_WINDOW_MS)) {
-            Log.i(TAG, "self-check: beginSelfCheckWindow failed")
+            if (verbose) Log.i(TAG, "self-check: beginSelfCheckWindow failed")
             return SelfCheckVerdict.INCONCLUSIVE
         }
 
@@ -451,10 +608,12 @@ object Activation {
         }
 
         val verdict = classifyExposure(secureHidden = secureHidden, amHidden = amHidden)
-        Log.i(TAG, "self-check finished: secureHidden=$secureHidden amHidden=$amHidden -> $verdict")
+        if (verbose) Log.i(TAG, "self-check finished: secureHidden=$secureHidden amHidden=$amHidden -> $verdict")
         verdict
     }.onFailure {
-        Log.e(TAG, "self-check threw", it)
+        if (ConfigStore.readLogLevel(context).code >= LogLevel.ERROR.code) {
+            Log.e(TAG, "self-check threw", it)
+        }
     }.getOrDefault(SelfCheckVerdict.INCONCLUSIVE)
 
     private fun classifyExposure(secureHidden: Boolean, amHidden: Boolean): SelfCheckVerdict = when {
@@ -467,6 +626,7 @@ object Activation {
     private const val SETTINGS_AUTHORITY = "settings"
     private const val CALL_METHOD_GET_SECURE = "GET_secure"
     private const val VALUE_KEY = "value"
+    private const val LEGACY_PROBE_KEY = "_hide_accessibility_probe"
     private const val SELF_CHECK_WINDOW_MS = 4_000L
     private const val PROBE_TIMEOUT_MS = 1_500L
     private const val PROBE_POLL_MS = 80L
