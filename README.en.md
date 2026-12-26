@@ -33,15 +33,20 @@ accessibility features and any app you did not select are unaffected.
 
 ## Features
 
-- **Per-app accessibility hiding.** When a selected app calls `AccessibilityManager.isEnabled()`
-  or `getEnabledAccessibilityServiceList()`, or reads `Settings.Secure.ACCESSIBILITY_ENABLED` /
-  `ENABLED_ACCESSIBILITY_SERVICES`, it gets "accessibility is off".
-- **Only the caller sees a false state.** The decision is based on `Binder.getCallingUid()`, not a global switch.
-- **On-device self-check.** Opening the main screen verifies once that the hooks really work:
-  the module temporarily adds itself to the hidden list, reads the accessibility state, then
-  **writes the user's own list straight back**. The screen also shows live values from both
-  intercepted paths.
-- **Localised UI.** Simplified Chinese, Traditional Chinese and English, switchable in-app on Android 13+.
+- **Per-app accessibility hiding.** When a selected app calls `AccessibilityManager.isEnabled()`,
+  `isTouchExplorationEnabled()` or `getEnabledAccessibilityServiceList()`, or reads
+  `Settings.Secure.ACCESSIBILITY_ENABLED`, `ENABLED_ACCESSIBILITY_SERVICES` or
+  `TOUCH_EXPLORATION_ENABLED` (via `GET_secure`, `LIST_secure` or `ContentResolver.query`), it
+  gets "accessibility is off".
+- **Only external callers see a false state.** Decisions use the full `Binder.getCallingUid()`
+  (supporting multi-user, Work Profile, dual apps / app cloners and Private Space) while
+  short-circuiting `system_server`'s own internal calls.
+- **Non-destructive dual-channel self-check & conflict diagnostics.** Opening the main screen
+  activates a short auto-expiring self-check window (never modifying your hidden app list) to
+  verify both `AccessibilityManager` and `Settings.Secure`, and combines API 102 `runningTargets`
+  with a direct `SettingsProvider` fallback hook to pinpoint Zygisk hook conflicts (e.g. `HMA-OSS`).
+- **API 102 hot reload & localised UI.** Supports hot reloading on compatible frameworks; UI in
+  Simplified Chinese, Traditional Chinese and English, switchable in-app on Android 13+.
 
 ## Requirements
 
@@ -65,10 +70,10 @@ accessibility features and any app you did not select are unaffected.
 3. Open the module → "Manage hidden apps" → select the target apps.
 4. Start (or restart) the target app. It will believe accessibility is off.
 
-> **Verify it works:** opening the main screen self-checks once — the module temporarily adds
-> itself to the hidden list, checks whether the readings turn into "not enabled", then puts your
-> own list straight back (an interrupted self-check is restored on the next launch too).
-> When the self-check fails, the status title says so.
+> **Verify it works:** opening the main screen runs a non-destructive self-check (using a
+> separate auto-expiring window without touching your hidden list) across both
+> `AccessibilityManager` and `Settings.Secure`. When the self-check fails or detects a conflict
+> with another low-level Zygisk hooking module (such as `HMA-OSS`), the status title tells you directly.
 > You can also check by hand: the "Current device state" section shows the two intercepted
 > paths. Tick the module's **own** package name and it reports "not enabled / empty list";
 > untick it and you get the real device values.

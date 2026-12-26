@@ -20,6 +20,8 @@
 
 package app.hide.accessibility.hook
 
+import android.os.Binder
+import android.os.Process
 import app.hide.accessibility.data.ConfigStore
 import app.hide.accessibility.utils.PackageNames
 import java.util.concurrent.atomic.AtomicLong
@@ -27,39 +29,54 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * 「这次 Binder 调用的发起方，是否在被隐藏列表里」的唯一判定点。
  *
- * 三个 hook 都调用这里，所有判据集中在一处。
- *
- * 判定链：`Binder.getCallingUid()` → `IPackageManager.getPackagesForUid(appId)` →
- * 逐个包名与隐藏列表求交。**任何一环失败都返回 null（不拦截）**——
- * 宁可漏拦也不能误拦：误拦会让未被勾选的应用也读到虚假状态。
+ * ## 自身调用快速短路（[MY_PID]）
+ *  - 当 `Binder.getCallingPid() == Process.myPid()` 时，说明这次调用来自 `system_server` 进程内部
+ *    （例如 `AccessibilityManagerService` 自己在后台线程读 `Settings.Secure`，或已执行 `clearCallingIdentity`）。
+ *  - **绝对不能**对 `system_server` 自己返回伪造结果：否则一旦用户在“系统应用”里误勾了与 `android.uid.system`（UID 1000）
+ *    共享 UID 的系统包（如 `com.android.settings`），`system_server` 自己读配置时也会被拦，导致全系统的无障碍服务彻底瘫痪。
+ *  - 同时，这层短路以 O(1) 零开销跳过了 `system_server` 自身的海量内部设置读取。
  */
 object CallerGuard {
 
-    /** 累计决策计数，用于 logcat 诊断 */
+    private val MY_PID: Int = Process.myPid()
+
+    /** 累计外部查询决策计数，用于诊断 */
     val queries = AtomicLong()
     val hits = AtomicLong()
 
-    /** 最近一次命中的包名，用于 logcat 诊断 */
+    /** 最近一次命中的包名 */
     @Volatile
     var lastHit: String? = null
         private set
 
-    /** 最近一次实际问到的调用方包名（不管有没有命中），用于 logcat 诊断 */
+    /** 最近一次实际问到的外部调用方包名 */
     @Volatile
     var lastCaller: String? = null
         private set
 
+    /** 是否为 system_server 进程内部发起的本地调用 */
+    fun isSelfProcessCall(): Boolean =
+        try {
+            Binder.getCallingPid() == MY_PID
+        } catch (_: Throwable) {
+            false
+        }
+
     /**
-     * 调用方在被隐藏列表里时返回它的包名，否则返回 null。
-     *
-     * 用「任一包名命中」而不是「第一个包名命中」：共享 UID 下
-     * `getNameForUid()` 只给一个名字，容易漏判；`getPackagesForUid()` 给全部。
+     * 调用方在被隐藏列表里时返回它的包名，否则返回 null（含内部调用或解析失败 → fail-open 不拦截）。
      */
     fun blockedCallerOrNull(): String? {
+        if (isSelfProcessCall()) return null
         queries.incrementAndGet()
-        val packages = PackageNames.callerPackages()
+        val uid = try {
+            Binder.getCallingUid()
+        } catch (_: Throwable) {
+            return null
+        }
+        if (uid <= 0) return null
+        val packages = PackageNames.packagesForUid(uid)
         if (packages.isEmpty()) return null
-        lastCaller = packages.first()
+        lastCaller = packages[0]
         for (pkg in packages) {
             if (ConfigStore.isBlocked(pkg)) {
                 hits.incrementAndGet()
@@ -70,13 +87,12 @@ object CallerGuard {
         return null
     }
 
-    /** 诊断读数。注意 [ConfigStore.blockedSnapshot] 就是 system_server 侧当前真正生效的列表。 */
+    /** 诊断读数 */
     fun debugSnapshot(): String = buildString {
         append("queries=").append(queries.get())
         append("  hits=").append(hits.get()).append('\n')
         append("lastCaller=").append(lastCaller ?: "-").append('\n')
         append("lastHit=").append(lastHit ?: "-").append('\n')
-        append("blocked(").append(ConfigStore.blockedSnapshot().size).append(")=")
-        append(ConfigStore.blockedSnapshot().sorted().joinToString(","))
+        append("blockedCount=").append(ConfigStore.blockedCount())
     }
 }

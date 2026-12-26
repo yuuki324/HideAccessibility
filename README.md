@@ -29,12 +29,12 @@
 ## 功能
 
 - **按应用隐藏无障碍状态**：勾选的应用调用 `AccessibilityManager.isEnabled()`、
-  `getEnabledAccessibilityServiceList()`，或读取 `Settings.Secure.ACCESSIBILITY_ENABLED` /
-  `ENABLED_ACCESSIBILITY_SERVICES` 时，拿到的是"无障碍没开"。
-- **只对调用方返回虚假状态**：判断依据是 `Binder.getCallingUid()`，不是全局开关。
-- **设备状态自检**：进入主界面时自动验证一次 hook 是否真的生效——临时把模块自己加进隐藏列表、
-  读一次无障碍状态，**读完立刻把用户自己的设置写回**；主界面同时直接显示两条被拦截通道的实测值。
-- **多语言**：简体中文 / 繁體中文 / English，Android 13+ 可在应用内切换。
+  `isTouchExplorationEnabled()`、`getEnabledAccessibilityServiceList()`，或通过 `GET_secure` /
+  `LIST_secure` / `ContentResolver.query` 读取 `Settings.Secure.ACCESSIBILITY_ENABLED`、
+  `ENABLED_ACCESSIBILITY_SERVICES`、`TOUCH_EXPLORATION_ENABLED` 时，拿到的是"无障碍没开"。
+- **只对外部调用方返回虚假状态**：判断依据是完整 `Binder.getCallingUid()`（原生兼容多用户、工作资料、应用分身与隐私空间），并对 `system_server` 自身内部调用快速短路放行。
+- **非破坏式双通道自检与冲突诊断**：进入主界面时通过数秒自动过期的独立自检窗口（绝不修改用户的隐藏应用列表），同时实测 `AccessibilityManager` 与 `Settings.Secure` 两条通道，并结合 API 102 `runningTargets` 与 `SettingsProvider` 双层钩子识别诸如 `HMA-OSS` 等底层 Zygisk 钩子覆盖冲突。
+- **支持 API 102 热重载与多语言**：支持在兼容热重载的框架上免重启更新钩子；提供简体中文 / 繁體中文 / English，Android 13+ 可在应用内切换。
 
 ## 环境要求
 
@@ -56,12 +56,11 @@
 3. 打开模块 →「管理被隐藏的应用」→ 勾选目标应用。
 4. 启动（或重启）目标应用，它会认为无障碍未开启。
 
-> **验证是否生效**：进入主界面会自动自检一次——把模块自己临时加进隐藏列表，看读数是否变成
-> "未启用"，随后立刻还原用户自己的列表（自检中断过的话，下次启动也会自动还原）。
-> 自检未通过时状态标题会直接给出提示。
+> **验证是否生效**：进入主界面会自动执行一次非破坏式自检（开启独立临时自检窗口，绝不改动用户的隐藏列表），
+> 同时检测 `AccessibilityManager` 与 `Settings.Secure` 两条通道是否均返回"未启用"。
+> 自检未通过或检测到与其他底层模块（如 Zygisk 版 `HMA-OSS` 的无障碍/设置钩子）冲突时，状态标题会直接给出针对性提示。
 > 也可以手动对照：「当前设备实际状态」区显示的就是被拦截的两条通道。
 > 把模块**自己**的包名勾上，该区域会显示"未启用 / 列表为空"；取消勾选则显示设备真值。
-> 读数能随勾选变化，说明 hook 正常工作。
 > 隐藏列表默认为空（只隐藏用户勾选的应用），模块自己要不要隐藏由用户决定。
 
 ## 语言

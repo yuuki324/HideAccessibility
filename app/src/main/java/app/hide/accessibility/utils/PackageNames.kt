@@ -20,145 +20,228 @@
 
 package app.hide.accessibility.utils
 
+import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Binder
-import android.util.Log
+import android.os.SystemClock
 import app.hide.accessibility.Const
 import app.hide.accessibility.hook.ModuleLog
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 把 Binder 调用方 UID 翻译成包名。
+ * 把 Binder 调用方 UID 翻译成包名集合（运行于 `system_server` 进程内）。
  *
- * 这是在 system_server 进程里跑的，两条可行路径（都不需要 Context）：
- *   1. `android.app.AppGlobals.getPackageManager()`（hidden API，Android 全版本都有）；
- *   2. `android.app.ActivityThread.getPackageManager()`（Android 13 及以前存在的静态便捷方法）。
+ * ## 三级降级路径
+ *  1. `android.app.AppGlobals.getPackageManager().getPackagesForUid(uid)`（全版本 hidden API）；
+ *  2. `android.app.ActivityThread.getPackageManager().getPackagesForUid(uid)`；
+ *  3. `ActivityThread.currentActivityThread().getSystemContext().getPackageManager().getPackagesForUid(uid)`
+ *     （公开 SDK 接口，抵御未来系统对 `IPackageManager` 的反射限制）。
  *
- * 两个类都是 hidden API：编译期 android.jar 里没有，只能按类名反射拿，
- * 所以这里全部用 `Class.forName` 而不是直接 import —— 直接 import 在编译期就过不了。
- *
- * 用 `getPackagesForUid()` 而不是 `getNameForUid()`：
- *  - 后者对共享 UID（`sharedUserId`、系统应用）可能返回 null 或只返回其中一个包名；
- *  - 前者返回 `String[]`，能覆盖"该 UID 下的所有包"，判断隐藏列表时不会漏。
+ * ## 关键正确性细节
+ *  - **必须传完整 `uid` 而不是 `uid % 100000`（`appId`）**：
+ *    `PackageManagerService.getPackagesForUid(int uid)` 内部按 `UserHandle.getUserId(uid)` 检查对应用户下的安装状态。
+ *    若截断成 `appId`（等价于强制查主用户 User 0），安装在工作资料（Island / Shelter）、小米/ColorOS 应用分身（User 999）、
+ *    Android 15+ 隐私空间（Private Space）中的应用在 User 0 未安装时会直接返回空，导致分身与多用户场景 100% 漏拦。
+ *  - **单调时钟 + 容量上限**：
+ *    使用 `SystemClock.elapsedRealtime()` 防止系统校时导致缓存失效异常；限制最大缓存条目数防止 isolated UID 长期累积造成内存泄漏。
  */
 object PackageNames {
 
     private const val TAG = "${Const.TAG}.PackageNames"
 
-    /** 解析结果缓存的有效期：安装/卸载后最多 3 秒内自愈，避免缓存脏数据 */
+    /** 正常解析结果缓存有效期：安装/卸载后最多 3 秒内自愈 */
     private const val CACHE_TTL_MS = 3_000L
 
-    /** `UserHandle.PER_USER_RANGE`：一个用户占用的 UID 数量，取不到时按 100000 兜底 */
-    private const val DEFAULT_PER_USER_RANGE = 100000
+    /** 空结果短期负缓存：避免无法映射的特殊 UID 在高频调用下反复反射打 Binder */
+    private const val NEGATIVE_CACHE_TTL_MS = 1_000L
 
-    private class Entry(val packages: Array<String>, val at: Long)
+    /** 缓存容量上限：防止 WebView / isolatedProcess 动态 UID 随开机时长无限增长 */
+    private const val MAX_CACHE_ENTRIES = 1024
+
+    private class Entry(val packages: Array<String>, val at: Long, val ttl: Long)
 
     private val cache = ConcurrentHashMap<Int, Entry>()
 
-    @Volatile
-    private var holder: Any? = null
+    private sealed interface Resolver {
+        val name: String
+        fun getPackagesForUid(uid: Int): Array<String>?
+
+        class Reflective(
+            private val holder: Any,
+            private val method: Method,
+            override val name: String,
+        ) : Resolver {
+            override fun getPackagesForUid(uid: Int): Array<String>? {
+                @Suppress("UNCHECKED_CAST")
+                return method.invoke(holder, uid) as? Array<String>
+            }
+        }
+
+        class SystemPackageManager(
+            private val pm: PackageManager,
+            override val name: String,
+        ) : Resolver {
+            override fun getPackagesForUid(uid: Int): Array<String>? = pm.getPackagesForUid(uid)
+        }
+    }
 
     @Volatile
-    private var getPackagesForUid: Method? = null
+    private var activeResolver: Resolver? = null
 
-    /** 解析通道是否可用，用于 logcat 诊断 */
+    /** 当前解析通道状态，用于诊断输出 */
     @Volatile
     var resolutionPath: String = "unresolved"
         private set
 
-    /** 最近一次解析失败的原因，用于 logcat 诊断 */
+    /** 最近一次解析失败原因，用于诊断输出 */
     @Volatile
     var lastError: String? = null
         private set
 
-    private val perUserRange: Int by lazy {
-        runCatching { Class.forName("android.os.UserHandle").getField("PER_USER_RANGE").getInt(null) }
-            .getOrDefault(DEFAULT_PER_USER_RANGE)
-    }
+    @Volatile
+    private var unavailableLogged = false
 
-    /** 当前 Binder 事务的调用方包名列表；拿不到时返回空数组（调用方必须按"不拦截"处理） */
+    /** 当前 Binder 事务的调用方包名列表；拿不到时返回空数组（调用方按 fail-open 不拦截处理） */
     fun callerPackages(): Array<String> {
-        val uid = runCatching { Binder.getCallingUid() }.getOrNull() ?: return emptyArray()
-        val appId = uid % perUserRange
-        val now = System.currentTimeMillis()
-        cache[appId]?.let { if (now - it.at < CACHE_TTL_MS) return it.packages }
-        val resolved = resolve(appId) ?: return cache[appId]?.packages ?: emptyArray()
-        cache[appId] = Entry(resolved, now)
-        return resolved
+        val uid = try {
+            Binder.getCallingUid()
+        } catch (_: Throwable) {
+            return emptyArray()
+        }
+        return packagesForUid(uid)
     }
 
-    /** 兼容用法：只要一个名字（诊断/日志用） */
+    /** 按指定完整 UID 查询包名列表 */
+    fun packagesForUid(uid: Int): Array<String> {
+        if (uid <= 0) return emptyArray()
+        val now = SystemClock.elapsedRealtime()
+        cache[uid]?.let { entry ->
+            if (now - entry.at < entry.ttl) return entry.packages
+        }
+
+        val resolved = resolve(uid)
+        if (resolved == null) {
+            // 解析器尚未就绪或调用异常：若有旧缓存暂用旧缓存，否则返回空（绝不把解析器故障永久写死）
+            return cache[uid]?.packages ?: emptyArray()
+        }
+
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            evictExpired(now)
+        }
+        val normalized = if (resolved.isEmpty()) emptyArray() else resolved
+        val ttl = if (normalized.isEmpty()) NEGATIVE_CACHE_TTL_MS else CACHE_TTL_MS
+        cache[uid] = Entry(normalized, now, ttl)
+        return normalized
+    }
+
+    /** 兼容用法：取首个包名（仅用于诊断/日志展示） */
     fun callerPackageName(): String? = callerPackages().firstOrNull()
 
-    /** 安装/卸载/UID 复用后清缓存 */
+    /** 清空缓存与绑定句柄（热重载或测试恢复时调用） */
     fun invalidate() {
         cache.clear()
+        activeResolver = null
     }
 
     /**
-     * 主动初始化解析器，不等第一个应用请求。
+     * 模块加载阶段的预热探测。
      *
-     * [resolutionPath] 的初始值是 `"unresolved"`，只有第一次真正调用 [callerPackages] 时
-     * 才会去探两个 hidden API 入口。于是开机日志里永远先看到 `resolver=unresolved`，
-     * 排查时很容易把它误读成"解析坏了"——实际上只是"还没人问"。
-     *
-     * 在模块加载时主动探一次：成功会打出 `resolver ready via ...`，失败会打出
-     * `cannot resolve UID to package name; nothing will be hidden`。这样从开机日志
-     * 就能直接区分"没触发"和"真的用不了"。
-     *
-     * 这里只做类加载和反射绑定，不发起 Binder 调用，放在 system_server 启动阶段安全。
+     * 注意：`onSystemServerStarting` 发生在 `PackageManagerService` 注册之前，
+     * 此时 `AppGlobals.getPackageManager()` 返回 null 是完全正常的启动时序，不能误报为 `UNAVAILABLE`；
+     * 标记为 `deferred` 等首个外部请求到来时再完成最终绑定。
      */
     fun warmUp() {
-        packageManager()
+        obtainResolver(isEarlyBoot = true)
     }
 
-    /** 诊断读数 */
+    /** 诊断快照 */
     fun debugSnapshot(): String =
         "resolver=$resolutionPath\ncachedUids=${cache.size}" + (lastError?.let { "\nlastError=$it" } ?: "")
 
-    private fun resolve(appId: Int): Array<String>? {
-        val (pm, method) = packageManager() ?: return null
-        return runCatching {
-            // 内部会做 Binder 调用；清掉 calling identity，免得受当前 Binder 事务的调用方身份干扰。
-            val restored = Binder.clearCallingIdentity()
-            try {
-                @Suppress("UNCHECKED_CAST")
-                method.invoke(pm, appId) as? Array<String>
-            } finally {
-                Binder.restoreCallingIdentity(restored)
+    private fun evictExpired(now: Long) {
+        val iterator = cache.entries.iterator()
+        while (iterator.hasNext()) {
+            val item = iterator.next().value
+            if (now - item.at >= item.ttl) {
+                iterator.remove()
             }
-        }.onFailure { lastError = it.toString() }.getOrNull()
+        }
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            cache.clear()
+        }
+    }
+
+    private fun resolve(uid: Int): Array<String>? {
+        val resolver = obtainResolver(isEarlyBoot = false) ?: return null
+        val token = Binder.clearCallingIdentity()
+        return try {
+            // 清掉 calling identity，以 system_server 自身身份（UID 1000）查询，
+            // 既避免被目标应用的权限边界拦截，也避免触发其他按非系统调用方过滤的 PMS 钩子。
+            resolver.getPackagesForUid(uid) ?: emptyArray()
+        } catch (t: Throwable) {
+            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+            lastError = "${cause.javaClass.simpleName}: ${cause.message}"
+            // 句柄可能已失效（如远端重建），清空以便下次重新绑定
+            activeResolver = null
+            ModuleLog.eThrottled(
+                key = "pkg_resolve",
+                tag = TAG,
+                message = "UID $uid package resolution failed via ${resolver.name}",
+                tr = cause,
+            )
+            null
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
     }
 
     @Synchronized
-    private fun packageManager(): Pair<Any, Method>? {
-        val cachedMethod = getPackagesForUid
-        val cachedHolder = holder
-        if (cachedMethod != null && cachedHolder != null) return cachedHolder to cachedMethod
+    private fun obtainResolver(isEarlyBoot: Boolean): Resolver? {
+        activeResolver?.let { return it }
 
-        resolveHolder("android.app.AppGlobals")?.let { pm ->
-            bind(pm, "AppGlobals.getPackageManager()")?.let { return pm to it }
-        }
-        resolveHolder("android.app.ActivityThread")?.let { pm ->
-            bind(pm, "ActivityThread.getPackageManager()")?.let { return pm to it }
-        }
-        if (resolutionPath == "unresolved") {
+        bindReflective("android.app.AppGlobals", "AppGlobals.getPackageManager()")?.let { return it }
+        bindReflective("android.app.ActivityThread", "ActivityThread.getPackageManager()")?.let { return it }
+        bindSystemContextPm()?.let { return it }
+
+        if (isEarlyBoot) {
+            if (resolutionPath == "unresolved") {
+                resolutionPath = "deferred(waiting_for_pms)"
+            }
+        } else {
             resolutionPath = "UNAVAILABLE"
-            ModuleLog.w(TAG, "cannot resolve UID to package name; nothing will be hidden")
+            if (!unavailableLogged) {
+                unavailableLogged = true
+                ModuleLog.w(TAG, "cannot resolve UID to package name yet; lastError=${lastError ?: "pms null"}")
+            }
         }
         return null
     }
 
-    private fun resolveHolder(className: String): Any? = runCatching {
-        Class.forName(className).getMethod("getPackageManager").invoke(null)
+    private fun bindReflective(holderClass: String, label: String): Resolver? = runCatching {
+        val pm = Class.forName(holderClass).getMethod("getPackageManager").invoke(null) ?: return null
+        val method = pm.javaClass.getMethod("getPackagesForUid", Int::class.javaPrimitiveType)
+        method.isAccessible = true
+        Resolver.Reflective(pm, method, label).also { onBound(it) }
+    }.onFailure {
+        lastError = "bind($label): ${it.javaClass.simpleName}: ${it.message}"
     }.getOrNull()
 
-    private fun bind(pm: Any, via: String): Method? = runCatching {
-        val method = pm.javaClass.getMethod("getPackagesForUid", Int::class.javaPrimitiveType)
-        holder = pm
-        getPackagesForUid = method
-        resolutionPath = via
-        ModuleLog.i(TAG, "resolver ready via $via")
-        method
-    }.onFailure { lastError = "bind($via): $it" }.getOrNull()
+    @android.annotation.SuppressLint("PrivateApi")
+    private fun bindSystemContextPm(): Resolver? = runCatching {
+        val atClass = Class.forName("android.app.ActivityThread")
+        val currentAt = atClass.getMethod("currentActivityThread").invoke(null) ?: return null
+        val sysCtx = atClass.getMethod("getSystemContext").invoke(currentAt) as? Context ?: return null
+        val pm = sysCtx.packageManager ?: return null
+        Resolver.SystemPackageManager(pm, "ActivityThread.systemContext.packageManager").also { onBound(it) }
+    }.onFailure {
+        lastError = "bind(systemContext): ${it.javaClass.simpleName}: ${it.message}"
+    }.getOrNull()
+
+    private fun onBound(resolver: Resolver) {
+        activeResolver = resolver
+        resolutionPath = resolver.name
+        unavailableLogged = false
+        ModuleLog.i(TAG, "resolver ready via ${resolver.name}")
+    }
 }

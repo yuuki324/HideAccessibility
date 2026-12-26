@@ -20,46 +20,45 @@
 
 package app.hide.accessibility.hook
 
-import android.util.Log
+import android.os.Process
+import android.os.SystemClock
+import app.hide.accessibility.BuildConfig
 import app.hide.accessibility.Const
 import app.hide.accessibility.data.ConfigStore
 import app.hide.accessibility.utils.PackageNames
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * system_server 侧的诊断日志，只写 logcat，不做界面回传。
- *
- * 这个模块的失效方式是**静默**的：模块没被注入 system_server 时
- * `onSystemServerStarting` 根本不执行，而模块 App 的界面照样显示「已激活」
- * （那条路径走 Provider + 框架投递，与"模块 dex 有没有被加载"无关）。
- * 这行日志让排查时能区分"模块没加载"（logcat 里什么都没有）
- * 和"加载了但没拦到"（有加载日志、无命中日志）。
- *
- * 读 system_server 的日志需要 root（非 root 的 `adb shell` 拿不到），
- * 所以这里不做 UI 回传。详见 README 的「遇到问题」一节。
+ * system_server 侧的诊断日志，同时写入 logcat 与框架日志（`ModuleLog`）。
  */
 object Diagnostics {
 
     private const val TAG = "${Const.TAG}.Diagnostics"
+    private const val HIT_LOG_COOLDOWN_MS = 5_000L
 
-    /** 记录"模块确实被加载进 system_server 了"以及 hook 安装结果 */
-    fun reportInstalled(hookResult: String, configNote: String) {
-        ModuleLog.i(TAG, "system_server loaded: pid=${android.os.Process.myPid()}")
+    /** 记录模块已加载进 system_server 以及 hook 安装结果 */
+    fun reportInstalled(hookResult: String, configNote: String, origin: String = "boot") {
+        ModuleLog.i(
+            TAG,
+            "system_server loaded ($origin): pid=${Process.myPid()} version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})",
+        )
         ModuleLog.i(TAG, "hooks: $hookResult")
         ModuleLog.i(TAG, "config: $configNote")
-        // 主动初始化 UID→包名解析器：否则要等第一个应用请求才会从 "unresolved" 变成
-        // 具体路径，开机日志里的 "resolver=unresolved" 很容易被误判成解析失败。
+        // 早期启动阶段仅做预探测（PMS 尚未就绪时标记为 deferred，不误报失败）
         PackageNames.warmUp()
-        ModuleLog.i(TAG, "blocked(${ConfigStore.blockedSnapshot().size}): ${ConfigStore.blockedSnapshot().sorted()}")
+        ModuleLog.i(TAG, "blockedCount=${ConfigStore.blockedCount()}")
         ModuleLog.i(TAG, PackageNames.debugSnapshot())
     }
 
-    private var lastTouch = 0L
+    private val lastTouchElapsed = AtomicLong(0L)
 
-    /** 首次命中时记一条，证明"判定链走通了"；之后不再刷屏 */
-    fun reportFirstHit(pkg: String, hook: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastTouch < 5_000) return
-        lastTouch = now
-        ModuleLog.i(TAG, "$hook masked for $pkg (queries=${CallerGuard.queries.get()} hits=${CallerGuard.hits.get()})")
+    /** 命中时按冷却窗口限流记日志，既能证明判定链走通，又不在高频查询下刷屏 */
+    fun reportHit(pkg: String, hook: String) {
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastTouchElapsed.get()
+        if (prev != 0L && now - prev < HIT_LOG_COOLDOWN_MS) return
+        if (lastTouchElapsed.compareAndSet(prev, now)) {
+            ModuleLog.i(TAG, "$hook masked for $pkg (queries=${CallerGuard.queries.get()} hits=${CallerGuard.hits.get()})")
+        }
     }
 }

@@ -21,35 +21,48 @@
 package app.hide.accessibility.hook
 
 import android.accessibilityservice.AccessibilityServiceInfo
-import android.os.BaseBundle
+import android.content.ContentProvider
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.Binder
 import android.os.Bundle
-import io.github.libxposed.api.XposedInterface
-import io.github.libxposed.api.XposedModule
+import android.os.Process
+import app.hide.accessibility.BuildConfig
 import app.hide.accessibility.Const
 import app.hide.accessibility.data.ConfigStore
 import app.hide.accessibility.utils.PackageNames
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Executable
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 真正做拦截的地方：system_server 进程内的 framework hook。
+ * `system_server` 进程内的核心拦截器。
  *
- * 拦截点只有三个——都是"应用自己去问系统：我这儿开了无障碍吗？"的入口：
+ * ## 拦截架构（全版本兼容 + 双层防覆盖 + 零分配快速放行）
  *
- *  1. `AccessibilityManagerService#addClient(IAccessibilityManagerClient, int)`
- *     应用进程第一次用 `AccessibilityManager` 时会注册一个 client，拿到的 long 是
- *     "你该看到的状态位掩码"。返回 0 等于告诉它：无障碍没开、也没有服务在跑。
- *  2. `AccessibilityManagerService#getEnabledAccessibilityServiceList(int, int)`
- *     直接返回空列表。
- *  3. `ContentProvider$Transport#call(..., "settings", "GET_secure", key, ...)`
- *     应用通过 `Settings.Secure.getString(ENABLED_ACCESSIBILITY_SERVICES/ACCESSIBILITY_ENABLED)`
- *     读设置时，把返回值改掉（只对 `_secure` 命名空间、只对这两个 key、只对被隐藏的调用方）。
+ *  1. **`AccessibilityManagerService#addClient`**：
+ *     按实际返回类型动态返回零值（Android 8.1~11 返回 `int 0`，Android 12+ 返回 `long 0L`），
+ *     不硬编码参数个数，兼容各版本 AOSP 与 OEM 扩展签名。
+ *  2. **`AccessibilityManagerService#getEnabledAccessibilityServiceList`**：
+ *     按实际返回类型返回空 `List` 或空 `ParceledListSlice`。
+ *  3. **`ContentProvider$Transport`（`call` + `query`）与 `SettingsProvider`（`call` + `query`）双层联动**：
+ *     - 预计算各重载的参数位置，热路径使用 `chain.getArg(idx)` O(1) 读取，**非目标请求零堆内存分配**；
+ *     - 完整兼容 Android 8.1~17+ 全部 `Transport#call` 签名（4 参无 authority、5 参带 callingPkg、
+ *       6 参带 attributionTag、5 参带 AttributionSource）；
+ *     - 同时覆盖 `GET_secure`、`LIST_secure` 与 `ContentResolver.query(content://settings/secure...)`，
+ *       堵死安全检测 SDK 通过 `Cursor` 查询绕过 `GET_secure` 的路径；
+ *     - 通过 `ThreadLocal` 去重标志联动 `SettingsProvider` 直连钩子：正常情况下 `SettingsProvider` 层零开销直通；
+ *       一旦 `ContentProvider$Transport` 被 `HMA-OSS` 等 Zygisk 底层钩子覆盖，`SettingsProvider` 层自动接管拦截并向界面上报冲突。
  *
- * 判断"是否隐藏"一律看 `Binder.getCallingUid()` 对应的包名 —— 也就是"谁在问，就只对谁返回虚假状态"，
- * 系统自己的无障碍服务、其他未被勾选的应用完全不受影响。
- *
- * 稳定性约定：每个 hook 体都自己吞异常并回落到原实现。system_server 里抛出去一个异常
- * 可能直接带走整个系统进程，代价远大于"这次没拦成"。
+ * ## 异常隔离原则
+ *  - 原方法（`chain.proceed()`）自身抛出的业务异常（如 `SettingsProvider` 的 `SecurityException`）原样透传，
+ *    绝不误记为模块故障，也绝不二次调用 `chain.proceed()`；
+ *  - 模块自身逻辑若发生异常，限流记录堆栈后安全回退到原方法或原返回值，绝不危及 `system_server`。
  */
 class FrameworkHooks(
     private val module: XposedModule,
@@ -58,245 +71,773 @@ class FrameworkHooks(
 
     private val tag = "${Const.TAG}.Hooks"
 
-    /** GET_secure 的探测日志只打前 3 条，避免刷 log */
+    /** 模块自身在框架侧登记的 appId（不依赖 PackageManager 即可校验自检探针身份） */
+    private val moduleAppId: Int = runCatching {
+        val uid = module.moduleApplicationInfo.uid
+        if (uid > 0) uid % PER_USER_RANGE else -1
+    }.getOrDefault(-1)
+
+    /** GET_secure 的探测日志只打前 3 条，避免刷屏 */
     private val probeBudget = AtomicInteger(3)
 
-    /**
-     * hook 安装结果，一行一条（分号分隔）。
-     *
-     * 只写日志的话，模块 App 想看"system_server 里到底装上了什么"就只能靠 root 读 logcat；
-     * 自检探针把它一并回传（见 [probeBundle]），界面上就能直接看到。
-     */
     @Volatile
-    private var installedNote = "not installed"
+    private var amsNote = "not installed"
 
-    /** 装上 hook，并返回一份人类可读的安装结果（写进 logcat 诊断日志） */
+    @Volatile
+    private var transportNote = "not installed"
+
+    @Volatile
+    private var settingsProviderNote = "pending"
+
+    @Volatile
+    private var settingsProviderHooked = false
+
+    /** 防止 Transport 层与 SettingsProvider 层重复拦截同一笔请求 */
+    private val inTransportCall = ThreadLocal<Boolean>()
+    private val inTransportQuery = ThreadLocal<Boolean>()
+
+    /** 防止 SettingsProvider 内部 query 重载互相委托时重复包装 Cursor */
+    private val inProviderQuery = ThreadLocal<Boolean>()
+
+    /** 标记原方法自身抛出的异常，与模块 hook 异常严格区分（关闭堆栈填充以保持零额外开销） */
+    private class OriginalMethodThrowable(val causeThrowable: Throwable) :
+        Throwable(null, causeThrowable, false, false)
+
+    /** 安装 system_server 基础钩子（AMS + ContentProvider$Transport） */
     fun install(): String {
-        val a11y = hookAccessibilityManagerService()
-        val transport = hookContentProviderTransport()
-        val note = "accessibility=$a11y\ntransport=$transport"
-        installedNote = note.replace('\n', ';')
-        return note
+        amsNote = hookAccessibilityManagerService()
+        transportNote = hookContentProviderTransport()
+        return currentHookSummary(multiline = true)
+    }
+
+    /**
+     * 在 `com.android.providers.settings` 加载进 `system_server` 时加装 `SettingsProvider` 直连钩子。
+     *
+     * 幂等：重复调用不会重复挂钩。
+     */
+    @Synchronized
+    fun installSettingsProvider(providerClassLoader: ClassLoader): String {
+        if (settingsProviderHooked) return settingsProviderNote
+        val clazz = findClass("com.android.providers.settings.SettingsProvider", providerClassLoader)
+        if (clazz == null) {
+            settingsProviderNote = "SettingsProvider: class not found"
+            ModuleLog.w(tag, "SettingsProvider class not found in $providerClassLoader")
+            return settingsProviderNote
+        }
+
+        val hooked = mutableListOf<String>()
+
+        // call(String method, String arg, Bundle extras) 或 call(String authority, String method, String arg, Bundle extras)
+        clazz.declaredMethods
+            .filter { it.name == "call" && it.returnType == Bundle::class.java }
+            .forEach { method ->
+                val spec = resolveProviderCallSpec(method) ?: return@forEach
+                if (hookAround(method) { chain ->
+                        if (inTransportCall.get() == java.lang.Boolean.TRUE) {
+                            proceedOriginal(chain)
+                        } else {
+                            handleSettingsCall(chain, spec, outerProviderField = null, via = "SettingsProvider")
+                        }
+                    }
+                ) {
+                    hooked += signatureOf(method)
+                }
+            }
+
+        // query(...) -> Cursor
+        clazz.declaredMethods
+            .filter { it.name == "query" && Cursor::class.java.isAssignableFrom(it.returnType) }
+            .forEach { method ->
+                val spec = resolveQuerySpec(method) ?: return@forEach
+                if (hookAround(method) { chain ->
+                        if (inTransportQuery.get() == java.lang.Boolean.TRUE ||
+                            inProviderQuery.get() == java.lang.Boolean.TRUE
+                        ) {
+                            proceedOriginal(chain)
+                        } else {
+                            inProviderQuery.set(java.lang.Boolean.TRUE)
+                            try {
+                                handleSettingsQuery(chain, spec, via = "SettingsProvider")
+                            } finally {
+                                inProviderQuery.set(java.lang.Boolean.FALSE)
+                            }
+                        }
+                    }
+                ) {
+                    hooked += signatureOf(method)
+                }
+            }
+
+        settingsProviderHooked = hooked.isNotEmpty()
+        settingsProviderNote = if (hooked.isEmpty()) {
+            "SettingsProvider: hook failed"
+        } else {
+            "SettingsProvider: " + hooked.joinToString(",")
+        }
+        ModuleLog.i(tag, "SettingsProvider hooks -> $settingsProviderNote")
+        return settingsProviderNote
+    }
+
+    private fun currentHookSummary(multiline: Boolean): String {
+        val sep = if (multiline) "\n" else ";"
+        return "accessibility=$amsNote${sep}transport=$transportNote${sep}settingsProvider=$settingsProviderNote"
     }
 
     // ------------------------------------------------------------ AccessibilityManagerService
 
     private fun hookAccessibilityManagerService(): String {
-        val clazz = findClass("com.android.server.accessibility.AccessibilityManagerService")
+        val clazz = findClass("com.android.server.accessibility.AccessibilityManagerService", classLoader)
         if (clazz == null) {
-            ModuleLog.e(tag, "AccessibilityManagerService not found; hooks NOT installed")
+            ModuleLog.e(tag, "AccessibilityManagerService not found; AMS hooks NOT installed")
             return "AMS: class not found"
         }
 
         val results = mutableListOf<String>()
 
-        // addClient(IAccessibilityManagerClient client, int userId) -> long
-        results += hookMethod(
-            clazz, "addClient",
-            paramCount = 2,
-            accept = { types -> types[0].name == "android.view.accessibility.IAccessibilityManagerClient" && isInt(types[1]) },
-        ) { chain ->
-            val caller = blockedCallerOrNull()
-            if (caller != null) {
-                Diagnostics.reportFirstHit(caller, "addClient")
-                0L
-            } else {
-                chain.proceed()
+        // 1. addClient: 不硬编码参数个数，按实际 returnType 返回 0（API <=30 为 int）或 0L（API 31+ 为 long）
+        val addClientMethods = clazz.declaredMethods.filter { method ->
+            method.name == "addClient" &&
+                method.parameterTypes.any { it.name == "android.view.accessibility.IAccessibilityManagerClient" }
+        }
+        if (addClientMethods.isEmpty()) {
+            ModuleLog.e(
+                tag,
+                "addClient not found in ${clazz.name}; candidates: " +
+                    clazz.declaredMethods.filter { it.name.contains("Client", ignoreCase = true) }
+                        .joinToString { signatureOf(it) },
+            )
+            results += "addClient:MISSING"
+        } else {
+            var okCount = 0
+            for (method in addClientMethods) {
+                val zeroResult = zeroValueFor(method.returnType)
+                if (hookAround(method) { chain ->
+                        val caller = CallerGuard.blockedCallerOrNull()
+                        if (caller != null) {
+                            Diagnostics.reportHit(caller, "addClient")
+                            zeroResult
+                        } else {
+                            proceedOriginal(chain)
+                        }
+                    }
+                ) {
+                    okCount++
+                }
             }
+            results += if (okCount > 0) "addClient:ok" else "addClient:FAILED"
         }
 
-        // getEnabledAccessibilityServiceList(int feedbackType, int userId) -> List<AccessibilityServiceInfo>
-        results += hookMethod(
-            clazz, "getEnabledAccessibilityServiceList",
-            paramCount = 2,
-            accept = { types -> isInt(types[0]) && isInt(types[1]) },
-        ) { chain ->
-            val caller = blockedCallerOrNull()
-            if (caller != null) {
-                Diagnostics.reportFirstHit(caller, "getEnabledAccessibilityServiceList")
-                emptyList<AccessibilityServiceInfo>()
-            } else {
-                chain.proceed()
+        // 2. getEnabledAccessibilityServiceList: 兼容 List 与 ParceledListSlice 返回类型
+        val serviceListMethods = clazz.declaredMethods.filter { it.name == "getEnabledAccessibilityServiceList" }
+        if (serviceListMethods.isEmpty()) {
+            ModuleLog.e(tag, "getEnabledAccessibilityServiceList not found in ${clazz.name}")
+            results += "getEnabledAccessibilityServiceList:MISSING"
+        } else {
+            var okCount = 0
+            for (method in serviceListMethods) {
+                val returnType = method.returnType
+                if (hookAround(method) { chain ->
+                        val caller = CallerGuard.blockedCallerOrNull()
+                        if (caller != null) {
+                            Diagnostics.reportHit(caller, "getEnabledAccessibilityServiceList")
+                            emptyServiceListFor(returnType)
+                        } else {
+                            proceedOriginal(chain)
+                        }
+                    }
+                ) {
+                    okCount++
+                }
             }
+            results += if (okCount > 0) "getEnabledAccessibilityServiceList:ok" else "getEnabledAccessibilityServiceList:FAILED"
         }
+
         return results.joinToString(",")
     }
 
-    // ------------------------------------------------------------ Settings.Secure 读取路径
+    // ------------------------------------------------------------ ContentProvider$Transport
 
     private fun hookContentProviderTransport(): String {
-        val clazz = findClass("android.content.ContentProvider\$Transport")
+        val clazz = findClass("android.content.ContentProvider\$Transport", classLoader)
+            ?: findClass("android.content.ContentProvider\$Transport", null)
         if (clazz == null) {
-            ModuleLog.e(tag, "ContentProvider\$Transport not found; Settings.Secure hook NOT installed")
+            ModuleLog.e(tag, "ContentProvider\$Transport not found; Transport hooks NOT installed")
             return "Transport: class not found"
         }
-        val candidates = clazz.declaredMethods.filter { it.name == "call" && it.returnType == Bundle::class.java }
-        if (candidates.isEmpty()) {
-            ModuleLog.e(tag, "ContentProvider\$Transport#call not found")
-            return "Transport: no call()"
-        }
-        ModuleLog.i(tag, "Transport#call candidates: " + candidates.joinToString { signatureOf(it) })
-        val hooked = mutableListOf<String>()
-        candidates.forEach { method ->
-            if (method.parameterTypes.none { it == String::class.java }) return@forEach
-            if (hookExecutable(method) { chain -> onSettingsCall(chain) }) hooked += signatureOf(method)
-        }
-        return if (hooked.isEmpty()) "Transport: hook failed" else "Transport: " + hooked.joinToString(",")
-    }
 
-    /**
-     * `Transport#call` 的 after 逻辑。
-     *
-     * 参数形状有两种（Android 10 起多了 AttributionSource）：
-     *   call(AttributionSource, String authority, String method, String arg, Bundle extras)  -> 6 参含 this
-     *   call(String authority, String method, String arg, Bundle extras)                      -> 5 参含 this
-     * 不靠位置硬猜，直接从 `chain.args` 里按类型取第一个 String 当 authority、第二个当 method、
-     * 第三个当 arg。
-     *
-     * 自检探针（[Const.PROBE_KEY]）在**调用原实现之前**就返回：那个 key 在系统设置里并不存在，
-     * 让 SettingsProvider 去查一个不存在的键，行为随 ROM 而异（可能直接抛异常），没必要冒这个险。
-     */
-    private fun onSettingsCall(chain: XposedInterface.Chain): Any? {
-        val strings = chain.args.filterIsInstance<String>()
-        if (strings.size >= 3 && strings[0] == SETTINGS_AUTHORITY && strings[1] == CALL_METHOD_GET_SECURE) {
-            val key = strings[2]
-            if (key == Const.PROBE_KEY && isModuleCaller()) {
-                // 顺手按最新内容重读一次配置：框架的变更通知不保证送到被注入的进程，
-                // 模块 App 每次问探针就是一次"请按现在的配置重新判定"的机会。
-                runCatching { ConfigStore.forceReload() }
-                return probeBundle()
+        val outerProviderField: Field? = runCatching {
+            clazz.declaredFields
+                .firstOrNull { ContentProvider::class.java.isAssignableFrom(it.type) }
+                ?.apply { isAccessible = true }
+        }.getOrNull()
+
+        val hooked = mutableListOf<String>()
+
+        // 1. Transport#call
+        val callCandidates = clazz.declaredMethods.filter { it.name == "call" && it.returnType == Bundle::class.java }
+        if (callCandidates.isEmpty()) {
+            ModuleLog.e(tag, "ContentProvider\$Transport#call not found")
+        } else {
+            ModuleLog.i(tag, "Transport#call candidates: " + callCandidates.joinToString { signatureOf(it) })
+            for (method in callCandidates) {
+                val spec = resolveTransportCallSpec(method) ?: continue
+                if (hookAround(method) { chain ->
+                        inTransportCall.set(java.lang.Boolean.TRUE)
+                        try {
+                            handleSettingsCall(chain, spec, outerProviderField, via = "Transport")
+                        } finally {
+                            inTransportCall.set(java.lang.Boolean.FALSE)
+                        }
+                    }
+                ) {
+                    hooked += signatureOf(method)
+                }
             }
         }
 
-        val result = chain.proceed()
-        if (strings.size < 3) return result
-        val authority = strings[0]
-        val method = strings[1]
-        val key = strings[2]
-        if (authority != SETTINGS_AUTHORITY || method != CALL_METHOD_GET_SECURE) return result
-
-        val bundle = result as? Bundle ?: return result
-        val replacement = when (key) {
-            ENABLED_ACCESSIBILITY_SERVICES -> ""
-            ACCESSIBILITY_ENABLED -> "0"
-            else -> return result
+        // 2. Transport#query（拦截通过 ContentResolver.query 直接读 settings/secure 表的检测手段）
+        val queryCandidates = clazz.declaredMethods.filter {
+            it.name == "query" && Cursor::class.java.isAssignableFrom(it.returnType)
+        }
+        for (method in queryCandidates) {
+            val spec = resolveQuerySpec(method) ?: continue
+            if (hookAround(method) { chain ->
+                    inTransportQuery.set(java.lang.Boolean.TRUE)
+                    try {
+                        handleSettingsQuery(chain, spec, via = "Transport")
+                    } finally {
+                        inTransportQuery.set(java.lang.Boolean.FALSE)
+                    }
+                }
+            ) {
+                hooked += signatureOf(method)
+            }
         }
 
-        val caller = blockedCallerOrNull()
-        if (probeBudget.getAndUpdate { if (it > 0) it - 1 else it } > 0) {
-            ModuleLog.i(tag, "GET_secure key=$key caller=${CallerGuard.lastCaller ?: "?"} blocked=${caller != null}")
-        }
-        if (caller == null) return result
+        return if (hooked.isEmpty()) "Transport: hook failed" else "Transport: " + hooked.joinToString(",")
+    }
 
-        // 直接改返回的 Bundle：既要改 value，也要让 libcore 的 generation index 失效，
-        // 否则 Settings.Secure 侧可能仍用自己缓存里的旧值。
-        (bundle as BaseBundle).putString(VALUE_KEY, replacement)
-        bundle.putInt(GENERATION_INDEX_KEY, -1)
-        Diagnostics.reportFirstHit(caller, "GET_secure($key)")
-        return bundle
+    // ------------------------------------------------------------ Settings call / query 核心拦截实现
+
+    /**
+     * 预计算的 `call` 参数索引。
+     *
+     * - [authorityIdx] >= 0 时直接比较该位置参数是否为 `"settings"`；
+     *   < 0 表示该签名不含 authority（例如 API 27~28 的 `Transport#call(callingPkg, method, arg, extras)`
+     *   或 `SettingsProvider#call(method, arg, extras)`），必要时通过 [requireOuterSettingsProvider] 校验实例。
+     * - [fallbackScan] 为 true 时退回按下标扫描（零分配）定位 `"GET_secure"` / `"LIST_secure"`，兼容非标 OEM 重载。
+     */
+    private class CallParamSpec(
+        val authorityIdx: Int,
+        val methodIdx: Int,
+        val argIdx: Int,
+        val requireOuterSettingsProvider: Boolean,
+        val fallbackScan: Boolean = false,
+    )
+
+    private class QueryParamSpec(
+        val uriIdx: Int,
+        val projectionIdx: Int,
+    )
+
+    private fun resolveTransportCallSpec(method: Method): CallParamSpec? {
+        val types = method.parameterTypes
+        if (types.none { it == String::class.java }) return null
+        val bundleIdx = types.indexOfLast { it == Bundle::class.java }
+        if (bundleIdx >= 2 &&
+            types[bundleIdx - 1] == String::class.java &&
+            types[bundleIdx - 2] == String::class.java
+        ) {
+            val methodIdx = bundleIdx - 2
+            val argIdx = bundleIdx - 1
+            // API 27~28: call(String callingPkg, String method, String arg, Bundle extras) -> bundleIdx == 3
+            // API 29:    call(String callingPkg, String authority, String method, String arg, Bundle extras) -> bundleIdx == 4
+            // API 30:    call(String callingPkg, String attributionTag, String authority, String method, String arg, Bundle extras) -> bundleIdx == 5
+            // API 31+:   call(AttributionSource, String authority, String method, String arg, Bundle extras) -> bundleIdx == 4
+            return if (bundleIdx == 3 && types[0] == String::class.java) {
+                CallParamSpec(
+                    authorityIdx = -1,
+                    methodIdx = methodIdx,
+                    argIdx = argIdx,
+                    requireOuterSettingsProvider = true,
+                )
+            } else if (bundleIdx >= 3 && types[bundleIdx - 3] == String::class.java) {
+                CallParamSpec(
+                    authorityIdx = bundleIdx - 3,
+                    methodIdx = methodIdx,
+                    argIdx = argIdx,
+                    requireOuterSettingsProvider = false,
+                )
+            } else {
+                CallParamSpec(-1, -1, -1, requireOuterSettingsProvider = false, fallbackScan = true)
+            }
+        }
+        return CallParamSpec(-1, -1, -1, requireOuterSettingsProvider = false, fallbackScan = true)
+    }
+
+    private fun resolveProviderCallSpec(method: Method): CallParamSpec? {
+        val types = method.parameterTypes
+        val bundleIdx = types.indexOfLast { it == Bundle::class.java }
+        // SettingsProvider#call(String method, String arg, Bundle extras) -> bundleIdx == 2
+        if (bundleIdx == 2 && types[0] == String::class.java && types[1] == String::class.java) {
+            return CallParamSpec(
+                authorityIdx = -1,
+                methodIdx = 0,
+                argIdx = 1,
+                requireOuterSettingsProvider = false,
+            )
+        }
+        // SettingsProvider#call(String authority, String method, String arg, Bundle extras) -> bundleIdx == 3
+        if (bundleIdx == 3 &&
+            types[0] == String::class.java &&
+            types[1] == String::class.java &&
+            types[2] == String::class.java
+        ) {
+            return CallParamSpec(
+                authorityIdx = 0,
+                methodIdx = 1,
+                argIdx = 2,
+                requireOuterSettingsProvider = false,
+            )
+        }
+        if (types.any { it == String::class.java }) {
+            return CallParamSpec(-1, -1, -1, requireOuterSettingsProvider = false, fallbackScan = true)
+        }
+        return null
+    }
+
+    private fun resolveQuerySpec(method: Method): QueryParamSpec? {
+        val types = method.parameterTypes
+        val uriIdx = types.indexOfFirst { it == Uri::class.java }
+        if (uriIdx < 0) return null
+        val projIdx = if (uriIdx + 1 < types.size && types[uriIdx + 1] == Array<String>::class.java) {
+            uriIdx + 1
+        } else {
+            -1
+        }
+        return QueryParamSpec(uriIdx = uriIdx, projectionIdx = projIdx)
+    }
+
+    private fun handleSettingsCall(
+        chain: XposedInterface.Chain,
+        spec: CallParamSpec,
+        outerProviderField: Field?,
+        via: String,
+    ): Any? {
+        // 顺手在首次看到 SettingsProvider 实例时补挂直连钩子（兜底个别不派发 onPackageReady 的环境）
+        var callMethod: String? = null
+        var key: String? = null
+
+        if (!spec.fallbackScan) {
+            callMethod = chain.getArg(spec.methodIdx) as? String ?: return proceedOriginal(chain)
+            if (callMethod != CALL_METHOD_GET_SECURE && callMethod != CALL_METHOD_LIST_SECURE) {
+                return proceedOriginal(chain)
+            }
+            if (spec.authorityIdx >= 0) {
+                val authority = chain.getArg(spec.authorityIdx) as? String
+                if (authority != SETTINGS_AUTHORITY) return proceedOriginal(chain)
+            } else if (spec.requireOuterSettingsProvider) {
+                if (!isSettingsTransportInstance(chain.thisObject, outerProviderField)) {
+                    return proceedOriginal(chain)
+                }
+            }
+            key = chain.getArg(spec.argIdx) as? String
+        } else {
+            // 非标签名零分配扫描：按参数位置直接读，不构造临时集合
+            val args = chain.args
+            val count = args.size
+            var foundIdx = -1
+            for (i in 0 until count) {
+                val v = args[i]
+                if (v === CALL_METHOD_GET_SECURE || v === CALL_METHOD_LIST_SECURE ||
+                    v == CALL_METHOD_GET_SECURE || v == CALL_METHOD_LIST_SECURE
+                ) {
+                    foundIdx = i
+                    callMethod = v as String
+                    break
+                }
+            }
+            if (foundIdx < 0) return proceedOriginal(chain)
+            if (foundIdx >= 1 && args[foundIdx - 1] is String && args[foundIdx - 1] != SETTINGS_AUTHORITY) {
+                // 前一个参数若不是 settings，再看更前一个是否出现了 settings（兼容意外穿插参数）
+                var hasAuthority = false
+                for (j in 0 until foundIdx) {
+                    if (args[j] == SETTINGS_AUTHORITY) {
+                        hasAuthority = true
+                        break
+                    }
+                }
+                if (!hasAuthority && !isSettingsTransportInstance(chain.thisObject, outerProviderField)) {
+                    return proceedOriginal(chain)
+                }
+            }
+            key = if (foundIdx + 1 < count) args[foundIdx + 1] as? String else null
+        }
+
+        if (!settingsProviderHooked && outerProviderField != null) {
+            maybeHookSettingsProviderFromTransport(chain.thisObject, outerProviderField)
+        }
+
+        // 1. 自检探针：在原实现执行前直接拦截返回，不把虚拟键交给真实 SettingsProvider
+        if (callMethod == CALL_METHOD_GET_SECURE && key == Const.PROBE_KEY && isModuleCaller()) {
+            runCatching { ConfigStore.forceReload() }
+            return probeBundle(via)
+        }
+
+        // 2. system_server 内部自身调用一律放行（绝不欺骗系统服务自己）
+        if (CallerGuard.isSelfProcessCall()) {
+            return proceedOriginal(chain)
+        }
+
+        // 3. GET_secure 快速键过滤：非无障碍相关键不查 UID、不碰缓存，直接放行
+        if (callMethod == CALL_METHOD_GET_SECURE) {
+            val replacement = replacementForSecureKey(key) ?: return proceedOriginal(chain)
+            val result = proceedOriginal(chain)
+            return try {
+                val bundle = result as? Bundle ?: return result
+                val caller = CallerGuard.blockedCallerOrNull()
+                if (probeBudget.getAndUpdate { if (it > 0) it - 1 else it } > 0) {
+                    ModuleLog.i(
+                        tag,
+                        "GET_secure($via) key=$key caller=${CallerGuard.lastCaller ?: "?"} blocked=${caller != null}",
+                    )
+                }
+                if (caller == null) return result
+                Diagnostics.reportHit(caller, "GET_secure($key)")
+                buildSpoofedValueBundle(bundle, replacement)
+            } catch (t: Throwable) {
+                ModuleLog.eThrottled("post_get_secure", tag, "GET_secure post-hook failed", t)
+                result
+            }
+        }
+
+        // 4. LIST_secure：防检测器批量拉取全部 secure 设置项
+        val result = proceedOriginal(chain)
+        return try {
+            val bundle = result as? Bundle ?: return result
+            val caller = CallerGuard.blockedCallerOrNull() ?: return result
+            val lines = bundle.getStringArrayList(RESULT_SETTINGS_LIST_KEY) ?: return result
+            val sanitized = ArrayList<String>(lines.size)
+            var changed = false
+            for (line in lines) {
+                val sep = line.indexOf('=')
+                if (sep > 0) {
+                    val itemKey = line.substring(0, sep)
+                    val rep = replacementForSecureKey(itemKey)
+                    if (rep != null) {
+                        sanitized.add("$itemKey=$rep")
+                        changed = true
+                        continue
+                    }
+                }
+                sanitized.add(line)
+            }
+            if (!changed) return result
+            Diagnostics.reportHit(caller, "LIST_secure")
+            Bundle(bundle).apply {
+                putStringArrayList(RESULT_SETTINGS_LIST_KEY, sanitized)
+            }
+        } catch (t: Throwable) {
+            ModuleLog.eThrottled("post_list_secure", tag, "LIST_secure post-hook failed", t)
+            result
+        }
+    }
+
+    private fun handleSettingsQuery(
+        chain: XposedInterface.Chain,
+        spec: QueryParamSpec,
+        via: String,
+    ): Any? {
+        if (CallerGuard.isSelfProcessCall()) {
+            return proceedOriginal(chain)
+        }
+        val uri = chain.getArg(spec.uriIdx) as? Uri ?: return proceedOriginal(chain)
+        if (uri.authority != SETTINGS_AUTHORITY) return proceedOriginal(chain)
+        val segments = uri.pathSegments
+        if (segments.isEmpty() || segments[0] != SECURE_PATH_SEGMENT) {
+            return proceedOriginal(chain)
+        }
+        // content://settings/secure/<specific_key>：若明确查的是无关设置项，直接放行
+        val explicitKey = if (segments.size >= 2) segments[1] else null
+        if (explicitKey != null && replacementForSecureKey(explicitKey) == null) {
+            return proceedOriginal(chain)
+        }
+
+        val caller = CallerGuard.blockedCallerOrNull() ?: return proceedOriginal(chain)
+
+        // 若调用方只投影了 ["value"] 而未请求 "name" 且未在 URI 指定具体键，临时补上 "name" 以便按行识别
+        var expandedProjection = false
+        var originalProjection: Array<String>? = null
+        var customArgs: Array<Any?>? = null
+        if (explicitKey == null && spec.projectionIdx >= 0) {
+            @Suppress("UNCHECKED_CAST")
+            val proj = chain.getArg(spec.projectionIdx) as? Array<String>
+            if (proj != null && proj.isNotEmpty() && COL_VALUE in proj && COL_NAME !in proj) {
+                originalProjection = proj
+                val expanded = proj.copyOf(proj.size + 1)
+                expanded[proj.size] = COL_NAME
+                val rawArgs = chain.args
+                customArgs = Array(rawArgs.size) { idx ->
+                    if (idx == spec.projectionIdx) expanded else rawArgs[idx]
+                }
+                expandedProjection = true
+            }
+        }
+
+        val result = proceedOriginal(chain, customArgs)
+        val cursor = result as? Cursor ?: return result
+
+        return try {
+            sanitizeSecureCursor(cursor, explicitKey, originalProjection, expandedProjection, caller, via)
+        } catch (t: Throwable) {
+            ModuleLog.eThrottled("post_query_secure", tag, "query(settings/secure) post-hook failed", t)
+            runCatching { cursor.moveToPosition(-1) }
+            cursor
+        }
+    }
+
+    private fun sanitizeSecureCursor(
+        cursor: Cursor,
+        explicitKey: String?,
+        originalProjection: Array<String>?,
+        expandedProjection: Boolean,
+        caller: String,
+        via: String,
+    ): Cursor {
+        if (cursor.count <= 0) return cursor
+        val valueIdx = cursor.getColumnIndex(COL_VALUE)
+        val nameIdx = cursor.getColumnIndex(COL_NAME)
+        if (valueIdx < 0 || (explicitKey == null && nameIdx < 0)) return cursor
+
+        val outColumns = originalProjection ?: cursor.columnNames
+        val outColIndices = IntArray(outColumns.size) { cursor.getColumnIndex(outColumns[it]) }
+        val rows = ArrayList<Array<Any?>>(cursor.count)
+        var modified = false
+
+        cursor.moveToPosition(-1)
+        while (cursor.moveToNext()) {
+            val rowKey = explicitKey ?: cursor.getString(nameIdx)
+            val replacement = replacementForSecureKey(rowKey)
+            if (replacement != null) modified = true
+
+            val row = arrayOfNulls<Any>(outColumns.size)
+            for (i in outColumns.indices) {
+                val colName = outColumns[i]
+                if (replacement != null && colName == COL_VALUE) {
+                    row[i] = replacement
+                } else {
+                    val srcIdx = outColIndices[i]
+                    row[i] = readCursorCell(cursor, srcIdx)
+                }
+            }
+            rows.add(row)
+        }
+
+        if (!modified && !expandedProjection) {
+            cursor.moveToPosition(-1)
+            return cursor
+        }
+
+        val matrix = MatrixCursor(outColumns, rows.size)
+        for (row in rows) {
+            matrix.addRow(row)
+        }
+        runCatching {
+            val extras = cursor.extras
+            if (extras != null && extras !== Bundle.EMPTY) {
+                matrix.extras = Bundle(extras)
+            }
+        }
+        // 确认新 Cursor 已完整构建后再关闭原 Cursor，保证异常兜底时原 Cursor 仍可用
+        runCatching { cursor.close() }
+        if (modified) {
+            Diagnostics.reportHit(caller, "QUERY_secure($via)")
+        }
+        return matrix
+    }
+
+    private fun readCursorCell(cursor: Cursor, index: Int): Any? {
+        if (index < 0 || cursor.isNull(index)) return null
+        return when (cursor.getType(index)) {
+            Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(index)
+            Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(index)
+            Cursor.FIELD_TYPE_STRING -> cursor.getString(index)
+            Cursor.FIELD_TYPE_BLOB -> cursor.getBlob(index)
+            else -> null
+        }
+    }
+
+    /**
+     * 构造伪造的 `GET_secure` 返回 Bundle。
+     *
+     * 绝不原地修改原 `Bundle`（避免遇到 `Bundle.EMPTY` 抛出 `UnsupportedOperationException` 或污染共享缓存），
+     * 同时剥离 `_track_generation` / `_generation` 并将 `_generation_index` 置为 `-1`，
+     * 使客户端 `Settings.NameValueCache` 不会把伪造值或真值写入永久 ashmem 缓存。
+     */
+    private fun buildSpoofedValueBundle(original: Bundle, replacement: String): Bundle =
+        Bundle(original).apply {
+            remove(TRACK_GENERATION_KEY)
+            remove(GENERATION_KEY)
+            putString(VALUE_KEY, replacement)
+            putInt(GENERATION_INDEX_KEY, -1)
+        }
+
+    private fun replacementForSecureKey(key: String?): String? = when (key) {
+        ENABLED_ACCESSIBILITY_SERVICES -> ""
+        ACCESSIBILITY_ENABLED -> "0"
+        TOUCH_EXPLORATION_ENABLED -> "0"
+        else -> null
+    }
+
+    private fun isSettingsTransportInstance(thisObj: Any?, outerField: Field?): Boolean {
+        if (thisObj == null || outerField == null) return true
+        return runCatching {
+            val provider = outerField.get(thisObj) ?: return true
+            provider.javaClass.name.contains("SettingsProvider")
+        }.getOrDefault(true)
+    }
+
+    private fun maybeHookSettingsProviderFromTransport(thisObj: Any?, outerField: Field) {
+        runCatching {
+            val provider = outerField.get(thisObj) ?: return
+            if (provider.javaClass.name == "com.android.providers.settings.SettingsProvider") {
+                provider.javaClass.classLoader?.let { installSettingsProvider(it) }
+            }
+        }
     }
 
     // ------------------------------------------------------------ 自检探针
 
     /**
-     * 只有模块自己能拿到探针的回答。
+     * 校验调用方是否为本模块 App。
      *
-     * 回答里包含"哪些包正在被隐藏"，那是模块的使用者自己的配置；任何第三方应用问一次就能
-     * 反推出模块是否存在、以及谁的隐藏状态被处理过。所以先确认调用方包名，不是模块就直接放行
-     * （让 SettingsProvider 按它自己的规则处理这个不存在的键）。
+     * 优先对比 `Binder.getCallingUid()` 的 `appId` 与框架注入的 `moduleApplicationInfo.uid`：
+     * 这一步完全在内存里完成，不依赖 `IPackageManager`，因此即使 `PackageNames` 解析出错或被其他模块干扰，
+     * 自检探针依然能可靠回应并把真实的 `resolver` 错误原因带回界面。
      */
-    private fun isModuleCaller(): Boolean =
-        runCatching { PackageNames.callerPackages().any { it == Const.MODULE_PACKAGE } }.getOrDefault(false)
+    private fun isModuleCaller(): Boolean {
+        val callingUid = runCatching { Binder.getCallingUid() }.getOrDefault(-1)
+        if (callingUid > 0 && moduleAppId > 0 && (callingUid % PER_USER_RANGE) == moduleAppId) {
+            return true
+        }
+        return runCatching {
+            PackageNames.packagesForUid(callingUid).any { it == Const.MODULE_PACKAGE }
+        }.getOrDefault(false)
+    }
 
-    /**
-     * system_server 侧的自检回答：hook 装上了什么、当前生效的隐藏列表是什么、
-     * UID→包名解析走到了哪条路。
-     *
-     * 这些读数以前只有 root 才能从 logcat 里看到，而"界面显示的勾选"与"system_server 真正
-     * 执行的列表"是两回事——探针就是把后者交回给模块界面。
-     */
-    private fun probeBundle(): Bundle = Bundle().apply {
+    private fun probeBundle(via: String): Bundle = Bundle().apply {
         val caller = runCatching { PackageNames.callerPackageName() }.getOrNull() ?: "-"
-        val blocked = runCatching { ConfigStore.blockedSnapshot().sorted() }.getOrDefault(emptyList())
+        val snapshot = runCatching { ConfigStore.blockedSnapshot() }.getOrDefault(emptySet())
+        val selfBlocked = snapshot.contains(Const.MODULE_PACKAGE) || ConfigStore.isSelfCheckWindowActive()
         putString(
             VALUE_KEY,
             buildString {
-                append("hook=").append(installedNote).append('\n')
-                append("pid=").append(android.os.Process.myPid()).append('\n')
+                append("hook=").append(currentHookSummary(multiline = false)).append('\n')
+                append("probeVia=").append(via).append('\n')
+                append("versionCode=").append(BuildConfig.VERSION_CODE).append('\n')
+                append("pid=").append(Process.myPid()).append('\n')
                 append("caller=").append(caller).append('\n')
-                append("blocked=").append(blocked.joinToString(",")).append('\n')
-                append("blockedSelf=").append(if (blocked.contains(Const.MODULE_PACKAGE)) "1" else "0").append('\n')
+                append("blockedCount=").append(snapshot.size).append('\n')
+                append("blockedSelf=").append(if (selfBlocked) "1" else "0").append('\n')
                 append("queries=").append(CallerGuard.queries.get()).append('\n')
                 append("hits=").append(CallerGuard.hits.get()).append('\n')
                 append("resolver=").append(PackageNames.resolutionPath)
+                PackageNames.lastError?.let { err ->
+                    append('\n').append("resolverError=").append(err.replace('\n', ' '))
+                }
             },
         )
         putInt(GENERATION_INDEX_KEY, -1)
     }
 
-    // ------------------------------------------------------------ 工具
+    // ------------------------------------------------------------ Hook 基础工具与异常兜底
 
-    /** 调用方在被隐藏列表里时返回它的包名，否则返回 null（含解析失败 → 不拦截） */
-    private fun blockedCallerOrNull(): String? = CallerGuard.blockedCallerOrNull()
-
-    private fun findClass(name: String): Class<*>? = runCatching { Class.forName(name, false, classLoader) }
-        .onFailure { ModuleLog.w(tag, "Class.forName($name) failed: ${it.message}") }
-        .getOrNull()
-
-    private inline fun hookMethod(
-        clazz: Class<*>,
-        name: String,
-        paramCount: Int,
-        accept: (Array<Class<*>>) -> Boolean,
-        crossinline body: (XposedInterface.Chain) -> Any?,
-    ): String {
-        val match = clazz.declaredMethods.firstOrNull { it.name == name && it.parameterCount == paramCount && accept(it.parameterTypes) }
-        if (match == null) {
-            ModuleLog.e(tag, "$name/$paramCount not found in ${clazz.name}; candidates: " +
-                clazz.declaredMethods.filter { it.name == name }.joinToString { signatureOf(it) })
-            return "$name:MISSING"
+    private fun proceedOriginal(chain: XposedInterface.Chain, customArgs: Array<Any?>? = null): Any? {
+        try {
+            return if (customArgs == null) chain.proceed() else chain.proceed(customArgs)
+        } catch (t: Throwable) {
+            throw OriginalMethodThrowable(t)
         }
-        return if (hookExecutable(match) { body(it) }) "$name:ok" else "$name:FAILED"
     }
 
-    private fun hookExecutable(executable: Executable, body: (XposedInterface.Chain) -> Any?): Boolean {
-        try {
+    private fun hookAround(executable: Executable, body: (XposedInterface.Chain) -> Any?): Boolean {
+        val sig = signatureOf(executable)
+        return try {
             module.hook(executable)
                 .setPriority(XposedInterface.PRIORITY_HIGHEST)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
                     try {
                         body(chain)
+                    } catch (orig: OriginalMethodThrowable) {
+                        // 原方法自身抛出的异常（如权限校验 SecurityException）必须直接透传，不记为模块错误
+                        throw orig.causeThrowable
                     } catch (t: Throwable) {
-                        // 记录后原样抛出，**不能**再调一次 chain.proceed()：
-                        //   - libxposed 的 PROTECTIVE 语义是"hooker 自身异常由框架吞掉并按没有 hook 继续"，
-                        //     不需要这里手动 proceed；
-                        //   - 而 proceed() 抛出的异常按文档必须原样传播给调用方。
-                        // 以前 catch 后又 proceed 一次，等于让原方法执行两遍：SettingsProvider 的
-                        // 写设置调用会因此重复抛 SecurityException，副作用也会发生两次。
-                        ModuleLog.e(tag, "hook body failed for ${signatureOf(executable)}", t)
-                        throw t
+                        // 走到这里说明异常发生在 proceedOriginal 之前（模块自身的预处理逻辑）：
+                        // 限流记录后回退调用一次原实现，确保系统调用不中断且绝不二次执行原方法。
+                        ModuleLog.eThrottled(sig, tag, "pre-hook failed for $sig", t)
+                        chain.proceed()
                     }
                 }
-            ModuleLog.i(tag, "hooked ${signatureOf(executable)}")
-            return true
+            ModuleLog.i(tag, "hooked $sig")
+            true
         } catch (t: Throwable) {
-            ModuleLog.e(tag, "hook ${signatureOf(executable)} failed", t)
-            return false
+            ModuleLog.e(tag, "install hook $sig failed", t)
+            false
         }
     }
+
+    private fun zeroValueFor(returnType: Class<*>): Any? = when (returnType) {
+        java.lang.Long.TYPE, java.lang.Long::class.java -> 0L
+        java.lang.Integer.TYPE, java.lang.Integer::class.java -> 0
+        java.lang.Boolean.TYPE, java.lang.Boolean::class.java -> false
+        java.lang.Short.TYPE, java.lang.Short::class.java -> 0.toShort()
+        java.lang.Byte.TYPE, java.lang.Byte::class.java -> 0.toByte()
+        java.lang.Float.TYPE, java.lang.Float::class.java -> 0f
+        java.lang.Double.TYPE, java.lang.Double::class.java -> 0.0
+        else -> null
+    }
+
+    private fun emptyServiceListFor(returnType: Class<*>): Any? {
+        if (List::class.java.isAssignableFrom(returnType)) {
+            return Collections.emptyList<AccessibilityServiceInfo>()
+        }
+        if (returnType.name == "android.content.pm.ParceledListSlice") {
+            return runCatching {
+                returnType.getMethod("emptyList").invoke(null)
+            }.getOrElse {
+                runCatching {
+                    returnType.getConstructor(List::class.java)
+                        .newInstance(Collections.emptyList<AccessibilityServiceInfo>())
+                }.getOrNull()
+            }
+        }
+        return Collections.emptyList<AccessibilityServiceInfo>()
+    }
+
+    private fun findClass(name: String, loader: ClassLoader?): Class<*>? =
+        runCatching { Class.forName(name, false, loader) }
+            .onFailure { ModuleLog.w(tag, "Class.forName($name) failed: ${it.message}") }
+            .getOrNull()
 
     private fun signatureOf(executable: Executable): String =
         executable.name + "(" + executable.parameterTypes.joinToString(",") { it.simpleName } + ")"
 
-    private fun isInt(type: Class<*>): Boolean = type == Int::class.javaPrimitiveType || type == Integer::class.java
-
     private companion object {
         const val SETTINGS_AUTHORITY = "settings"
+        const val SECURE_PATH_SEGMENT = "secure"
         const val CALL_METHOD_GET_SECURE = "GET_secure"
+        const val CALL_METHOD_LIST_SECURE = "LIST_secure"
+        const val RESULT_SETTINGS_LIST_KEY = "result_settings_list"
         const val ENABLED_ACCESSIBILITY_SERVICES = "enabled_accessibility_services"
         const val ACCESSIBILITY_ENABLED = "accessibility_enabled"
+        const val TOUCH_EXPLORATION_ENABLED = "touch_exploration_enabled"
+        const val COL_NAME = "name"
+        const val COL_VALUE = "value"
         const val VALUE_KEY = "value"
         const val GENERATION_INDEX_KEY = "_generation_index"
+        const val GENERATION_KEY = "_generation"
+        const val TRACK_GENERATION_KEY = "_track_generation"
+        const val PER_USER_RANGE = 100_000
     }
 }

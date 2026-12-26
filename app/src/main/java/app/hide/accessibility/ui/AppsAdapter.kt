@@ -21,6 +21,10 @@
 package app.hide.accessibility.ui
 
 import android.content.Context
+import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
+import android.util.LruCache
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -30,15 +34,44 @@ import android.widget.ImageView
 import android.widget.TextView
 import app.hide.accessibility.R
 import app.hide.accessibility.utils.AppRow
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
-/** 应用列表适配器（纯 framework View，不依赖 androidx / material） */
+/**
+ * 应用列表适配器（纯 framework View，不依赖 androidx / material）。
+ *
+ * 优化点：
+ *  1. 使用 `ViewHolder` 复用子视图引用，避免滑动时每帧重复 `findViewById`；
+ *  2. 使用有界 [LruCache] 缓存应用图标，避免应用数量多（500+）时无界 `HashMap` 撑爆内存；
+ *  3. 图标解码放到后台线程池异步完成，彻底消除列表快速滑动时的主线程卡顿。
+ */
 class AppsAdapter(
     private val context: Context,
     private val onToggle: (AppRow) -> Unit,
 ) : BaseAdapter() {
 
+    private class ViewHolder(view: View) {
+        val icon: ImageView = view.findViewById(R.id.app_icon)
+        val name: TextView = view.findViewById(R.id.app_name)
+        val pkg: TextView = view.findViewById(R.id.app_package)
+        val check: CheckBox = view.findViewById(R.id.app_check)
+    }
+
     private val rows = ArrayList<AppRow>()
-    private val iconCache = HashMap<String, android.graphics.drawable.Drawable?>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val iconExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "ha-icon-loader").apply { isDaemon = true }
+    }
+    private val pendingIcons: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+
+    private val iconCache = object : LruCache<String, Drawable>(128) {}
+    private val defaultIcon: Drawable? by lazy {
+        runCatching { context.packageManager.defaultActivityIcon }.getOrNull()
+    }
+
+    @Volatile
+    private var released = false
 
     fun submit(list: List<AppRow>) {
         rows.clear()
@@ -46,32 +79,66 @@ class AppsAdapter(
         notifyDataSetChanged()
     }
 
+    fun shutdown() {
+        released = true
+        mainHandler.removeCallbacksAndMessages(null)
+        iconExecutor.shutdownNow()
+        iconCache.evictAll()
+    }
+
     override fun getCount(): Int = rows.size
     override fun getItem(position: Int): Any = rows[position]
     override fun getItemId(position: Int): Long = rows[position].packageName.hashCode().toLong()
 
     override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-        val view = convertView ?: LayoutInflater.from(context).inflate(R.layout.item_app, parent, false)
+        val view: View
+        val holder: ViewHolder
+        if (convertView == null) {
+            view = LayoutInflater.from(context).inflate(R.layout.item_app, parent, false)
+            holder = ViewHolder(view)
+            view.tag = holder
+        } else {
+            view = convertView
+            holder = (view.tag as? ViewHolder) ?: ViewHolder(view).also { view.tag = it }
+        }
+
         val row = rows[position]
+        holder.name.text = row.label
+        holder.pkg.text = row.packageName
+        holder.check.isChecked = row.blocked
+        bindIcon(holder.icon, row.packageName)
 
-        val icon = view.findViewById<ImageView>(R.id.app_icon)
-        val name = view.findViewById<TextView>(R.id.app_name)
-        val pkg = view.findViewById<TextView>(R.id.app_package)
-        val check = view.findViewById<CheckBox>(R.id.app_check)
-
-        name.text = row.label
-        pkg.text = row.packageName
-        check.isChecked = row.blocked
-        icon.setImageDrawable(iconOf(row.packageName))
-
-        // 整行点击都由 Activity 处理，避免 CheckBox 自己抢走焦点导致点击无反应
         view.setOnClickListener { onToggle(row) }
-        check.setOnClickListener { onToggle(row) }
+        holder.check.setOnClickListener { onToggle(row) }
         return view
     }
 
-    private fun iconOf(packageName: String): android.graphics.drawable.Drawable? =
-        iconCache.getOrPut(packageName) {
-            runCatching { context.packageManager.getApplicationIcon(packageName) }.getOrNull()
+    private fun bindIcon(imageView: ImageView, packageName: String) {
+        imageView.tag = packageName
+        val cached = iconCache.get(packageName)
+        if (cached != null) {
+            imageView.setImageDrawable(cached)
+            return
         }
+        imageView.setImageDrawable(defaultIcon)
+        if (released || !pendingIcons.add(packageName)) return
+
+        iconExecutor.execute {
+            val loaded = try {
+                if (released) null else context.packageManager.getApplicationIcon(packageName)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                pendingIcons.remove(packageName)
+            }
+            if (loaded != null && !released) {
+                iconCache.put(packageName, loaded)
+                mainHandler.post {
+                    if (!released && imageView.tag == packageName) {
+                        imageView.setImageDrawable(loaded)
+                    }
+                }
+            }
+        }
+    }
 }

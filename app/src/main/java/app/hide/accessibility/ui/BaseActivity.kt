@@ -26,8 +26,8 @@ import android.os.Bundle
 /**
  * 极简基类：不引入 androidx，系统栏完全交给主题。
  *
- * 用 framework 的 `Theme.DeviceDefault.DayNight`（见 res/values/themes.xml 与 values-night），
- * 深浅色跟随系统，不需要 AppCompatDelegate。
+ * 用 framework 的 `Theme.DeviceDefault.Light` / `Theme.DeviceDefault`（见 res/values/themes.xml 与 values-night），
+ * 兼容 API 27+ 且深浅色跟随系统，不需要 AppCompatDelegate。
  *
  * 这里刻意**不**在代码里设置状态栏/导航栏的颜色与图标亮暗：
  *
